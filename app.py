@@ -9,6 +9,7 @@ import secrets
 import json
 import html
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # =========================================================
 # AC EQUITATION - APPLICATION DU CLUB
@@ -107,6 +108,12 @@ div[data-testid="stMetric"] {
     padding: 16px;
 }
 
+/* Grandes fenêtres de rubriques coach */
+div[data-testid="stDialog"] > div {
+    width: 95vw !important;
+    max-width: 1500px !important;
+}
+
 /* Navigation publique */
 div[data-testid="stRadio"] > div {
     gap: 8px;
@@ -199,7 +206,9 @@ BACKUP_TABLES = [
     "lesson_changes", "stages", "events", "registrations", "posts",
     "rides", "notifications", "stable_staff", "stable_tasks",
     "full_boarding", "owners", "owner_horses",
-    "owner_horse_assignments", "pony_assignments"
+    "owner_horse_assignments", "pony_assignments", "daily_assignments",
+    "equid_weekly_limits", "payments", "polls", "poll_options",
+    "poll_votes", "student_accounts"
 ]
 
 
@@ -333,7 +342,7 @@ def create_backup_json():
     }
     for table in BACKUP_TABLES:
         contenu["tables"][table] = [
-            dict(record) for record in rows(f'SELECT * FROM "{table}" ORDER BY id')
+            dict(record) for record in rows(f'SELECT * FROM "{table}" ORDER BY 1')
         ]
     return json.dumps(
         contenu,
@@ -657,6 +666,64 @@ def init_db():
         "ALTER TABLE assignments ADD COLUMN IF NOT EXISTS date_cours TEXT"
     )
 
+    # Attributions ponctuelles pour une date précise (sans écraser le planning habituel)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS daily_assignments (
+            id BIGSERIAL PRIMARY KEY,
+            date_cours TEXT NOT NULL,
+            lesson_id INTEGER NOT NULL,
+            child_id INTEGER NOT NULL,
+            pony_id INTEGER,
+            UNIQUE(date_cours, lesson_id, child_id)
+        )
+    """)
+    # Limite hebdomadaire personnalisable par équidé (600 min = 10 h par défaut)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS equid_weekly_limits (
+            pony_id INTEGER PRIMARY KEY,
+            max_minutes INTEGER NOT NULL DEFAULT 600
+        )
+    """)
+    # Suivi des règlements de cours et de stages
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS payments (
+            id BIGSERIAL PRIMARY KEY, child_id INTEGER NOT NULL,
+            type TEXT NOT NULL, item_id INTEGER, label TEXT NOT NULL,
+            amount REAL DEFAULT 0, statut TEXT DEFAULT 'À payer',
+            date_echeance TEXT, created_at TEXT
+        )
+    """)
+    # Sondages et réponses nominatives liées au cavalier connecté
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS polls (
+            id BIGSERIAL PRIMARY KEY, question TEXT NOT NULL,
+            active INTEGER DEFAULT 1, created_at TEXT
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS poll_options (
+            id BIGSERIAL PRIMARY KEY, poll_id INTEGER NOT NULL,
+            option_text TEXT NOT NULL
+        )
+    """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS poll_votes (
+            id BIGSERIAL PRIMARY KEY, poll_id INTEGER NOT NULL,
+            option_id INTEGER NOT NULL, child_id INTEGER NOT NULL,
+            created_at TEXT, UNIQUE(poll_id, child_id)
+        )
+    """)
+    # Accès élève : code individuel créé par le coach, en complément du nom et du cours habituel
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS student_accounts (
+            child_id INTEGER PRIMARY KEY, pin_hash TEXT NOT NULL
+        )
+    """)
+    db.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS rattrapage_date TEXT")
+    db.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS rattrapage_lesson_id INTEGER")
+    db.execute("ALTER TABLE requests ADD COLUMN IF NOT EXISTS absence_date TEXT")
+    db.execute("ALTER TABLE registrations ADD COLUMN IF NOT EXISTS paiement_statut TEXT DEFAULT 'À payer'")
+
     db.execute("""
         CREATE TABLE IF NOT EXISTS ac_equitation_migrations (
             name TEXT PRIMARY KEY,
@@ -667,6 +734,22 @@ def init_db():
 
 init_db()
 migrate_legacy_sqlite()
+
+def equid_weekly_minutes(pony_id, exclude_assignment_id=None):
+    sql = """SELECT COALESCE(SUM(COALESCE(l.duree, 0)), 0) AS minutes
+             FROM assignments a JOIN lessons l ON l.id=a.lesson_id
+             WHERE a.pony_id=?"""
+    values = [pony_id]
+    if exclude_assignment_id is not None:
+        sql += " AND a.id<>?"
+        values.append(exclude_assignment_id)
+    result = one(sql, tuple(values))
+    return int(result["minutes"] or 0) if result else 0
+
+def equid_weekly_limit(pony_id):
+    result = one("SELECT max_minutes FROM equid_weekly_limits WHERE pony_id=?", (pony_id,))
+    return int(result["max_minutes"]) if result else 600
+
 
 # -------------------- SECURITE --------------------
 
@@ -951,13 +1034,30 @@ def public_page():
 
         type_compte = st.radio(
             "Je suis :",
-            ["Famille", "Coach", "Palefrenier"],
+            ["Famille", "Élève", "Coach", "Palefrenier"],
             horizontal=True
         )
 
+        student_course_id = None
+        student_first_name = ""
+        student_last_name = ""
+        if type_compte == "Élève":
+            student_first_name = st.text_input("Prénom de l'élève")
+            student_last_name = st.text_input("Nom de famille de l'élève")
+            student_courses = rows("SELECT id, jour, heure, niveau FROM lessons ORDER BY jour, heure")
+            student_course_options = {
+                f"{x['jour']} - {x['heure']} - {x['niveau']}": x["id"]
+                for x in student_courses
+            }
+            if student_course_options:
+                selected_course = st.selectbox("Cours habituel", list(student_course_options.keys()))
+                student_course_id = student_course_options[selected_course]
+            else:
+                st.warning("Aucun cours n'est encore publié.")
+
         with st.form("login_form"):
-            identifiant = st.text_input("Identifiant")
-            password = st.text_input("Mot de passe", type="password")
+            identifiant = st.text_input("Identifiant") if type_compte != "Élève" else ""
+            password = st.text_input("Mot de passe / code élève", type="password")
             ok = st.form_submit_button("Se connecter")
 
             if ok:
@@ -975,6 +1075,27 @@ def public_page():
                         st.rerun()
                     else:
                         st.error("Identifiant ou mot de passe incorrect.")
+
+                elif type_compte == "Élève":
+                    if not student_first_name.strip() or not student_last_name.strip() or student_course_id is None:
+                        st.error("Indique ton prénom, ton nom et ton cours habituel.")
+                    else:
+                        student = one(
+                            """SELECT c.*, a.lesson_id, sa.pin_hash
+                            FROM children c
+                            JOIN assignments a ON a.child_id=c.id
+                            JOIN student_accounts sa ON sa.child_id=c.id
+                            WHERE LOWER(c.prenom)=LOWER(?) AND LOWER(COALESCE(c.nom,''))=LOWER(?)
+                            AND a.lesson_id=? ORDER BY a.id DESC LIMIT 1""",
+                            (student_first_name.strip(), student_last_name.strip(), student_course_id)
+                        )
+                        if student and check_password(password, student["pin_hash"]):
+                            st.session_state.role = "student"
+                            st.session_state.user_id = student["id"]
+                            st.session_state.username = student["prenom"] + " " + (student["nom"] or "")
+                            st.rerun()
+                        else:
+                            st.error("Élève introuvable, cours incorrect ou code invalide. Demande ton code au coach.")
 
                 elif type_compte == "Coach":
                     user = one(
@@ -1055,29 +1176,34 @@ def public_page():
 
 def family_page():
 
-    family_id = st.session_state.user_id
-    family = one("SELECT * FROM families WHERE id=?", (family_id,))
-
-    st.header("Espace famille")
-    st.write("Bienvenue", family["nom"])
+    is_student = st.session_state.role == "student"
+    if is_student:
+        student_child = one("SELECT * FROM children WHERE id=?", (st.session_state.user_id,))
+        if not student_child:
+            st.error("Compte élève introuvable.")
+            return
+        family_id = student_child["family_id"]
+        family = one("SELECT * FROM families WHERE id=?", (family_id,)) if family_id else None
+        st.header("Espace élève")
+        st.write("Bienvenue", student_child["prenom"])
+    else:
+        family_id = st.session_state.user_id
+        family = one("SELECT * FROM families WHERE id=?", (family_id,))
+        st.header("Espace famille")
+        st.write("Bienvenue", family["nom"] if family else "")
 
     tabs = st.tabs([
-        "Mes enfants",
-        "Ajouter un enfant",
-        "Mes cours",
-        "Absences et rattrapages",
-        "Demi-pension",
-        "Stages et événements",
-        "Notifications"
+        "Mes enfants", "Ajouter un enfant", "Mes cours",
+        "Absences et rattrapages", "Demi-pension",
+        "Stages et événements", "Notifications", "Paiements", "Sondages"
     ])
 
     # ---------------- ENFANTS ----------------
 
     with tabs[0]:
-        children = rows(
-            "SELECT * FROM children WHERE family_id=?",
-            (family_id,)
-        )
+        children = ([student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=?", (family_id,)
+        ))
 
         if not children:
             st.info("Ajoutez votre premier enfant dans l'onglet suivant.")
@@ -1090,63 +1216,78 @@ def family_page():
                 if child["photo"]:
                     st.image(child["photo"], width=180)
 
-                pony = one(
-                    """SELECT ponies.nom FROM assignments
-                    JOIN ponies ON ponies.id=assignments.pony_id
-                    WHERE assignments.child_id=?
-                    ORDER BY assignments.id DESC LIMIT 1""",
-                    (child["id"],)
-                )
-                st.write(
-                    "Poney attribué :",
-                    pony["nom"] if pony else "Pas encore attribué"
-                )
+                now_fr = datetime.now(ZoneInfo("Europe/Paris"))
+                child_lessons_today = rows("""SELECT lessons.id FROM assignments
+                    JOIN lessons ON lessons.id=assignments.lesson_id
+                    WHERE assignments.child_id=? AND lessons.jour=?""",
+                    (child["id"], ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"][now_fr.weekday()]))
+                if child_lessons_today and now_fr.hour >= 6:
+                    lesson_ids_today = [x["id"] for x in child_lessons_today]
+                    pony = one("""SELECT p.nom FROM daily_assignments da
+                        JOIN ponies p ON p.id=da.pony_id
+                        JOIN lessons l ON l.id=da.lesson_id
+                        WHERE da.child_id=? AND da.date_cours=? AND l.jour=?
+                        ORDER BY l.heure LIMIT 1""",
+                        (child["id"], now_fr.date().isoformat(), ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"][now_fr.weekday()]))
+                    if not pony:
+                        pony = one("""SELECT p.nom FROM assignments a
+                            JOIN ponies p ON p.id=a.pony_id
+                            WHERE a.child_id=? AND a.lesson_id IN (SELECT id FROM lessons WHERE jour=?)
+                            ORDER BY a.id DESC LIMIT 1""",
+                            (child["id"], ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"][now_fr.weekday()]))
+                    st.write("Monture du jour :", pony["nom"] if pony else "Pas encore attribuée")
+                else:
+                    st.info("Ta monture sera révélée le matin de ton cours, à partir de 6 h.")
 
     
     # ---------------- AJOUT ENFANT ----------------
 
     with tabs[1]:
-        with st.form("add_child"):
-            prenom = st.text_input("Prénom de l'enfant")
-            nom = st.text_input("Nom de famille de l'enfant")
-            age = st.number_input(
-                "Âge", min_value=2, max_value=99, value=8
-            )
-            galop = st.selectbox(
-                "Niveau",
-                ["Débutant", "Galop 1", "Galop 2", "Galop 3",
-                 "Galop 4", "Galop 5", "Galop 6", "Galop 7"]
-            )
-            photo = st.text_input("Lien de la photo (facultatif)")
+        if is_student:
+            st.info("Cette rubrique est réservée au responsable de famille.")
+        else:
+            with st.form("add_child"):
+                prenom = st.text_input("Prénom de l'enfant")
+                nom = st.text_input("Nom de famille de l'enfant")
+                age = st.number_input(
+                    "Âge", min_value=2, max_value=99, value=8
+                )
+                galop = st.selectbox(
+                    "Niveau",
+                    ["Débutant", "Galop 1", "Galop 2", "Galop 3",
+                     "Galop 4", "Galop 5", "Galop 6", "Galop 7"]
+                )
+                photo = st.text_input("Lien de la photo (facultatif)")
 
-            ok = st.form_submit_button("Ajouter l'enfant")
+                ok = st.form_submit_button("Ajouter l'enfant")
 
-            if ok:
-                if prenom.strip() and nom.strip():
-                    execute(
-                        """INSERT INTO children
-                        (family_id, prenom, nom, age, galop, photo)
-                        VALUES (?, ?, ?, ?, ?, ?)""",
-                        (family_id, prenom.strip(), nom.strip(),
-                         age, galop, photo)
-                    )
-                    st.success("Enfant ajouté.")
-                    st.rerun()
-                else:
-                    st.error("Indique le prénom et le nom.")
+                if ok:
+                    if prenom.strip() and nom.strip():
+                        execute(
+                            """INSERT INTO children
+                            (family_id, prenom, nom, age, galop, photo)
+                            VALUES (?, ?, ?, ?, ?, ?)""",
+                            (family_id, prenom.strip(), nom.strip(),
+                             age, galop, photo)
+                        )
+                        st.success("Enfant ajouté.")
+                        st.rerun()
+                    else:
+                        st.error("Indique le prénom et le nom.")
     # ---------------- COURS ----------------
 
     with tabs[2]:
-        children = rows(
-            "SELECT * FROM children WHERE family_id=?",
-            (family_id,)
-        )
+        children = ([student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=?", (family_id,)
+        ))
 
         for child in children:
             st.subheader(child["prenom"])
             assigned = rows(
-                """SELECT lessons.* FROM assignments
+                """SELECT lessons.*, assignments.pony_id, ponies.nom AS poney_habituel
+                FROM assignments
                 JOIN lessons ON lessons.id=assignments.lesson_id
+                LEFT JOIN ponies ON ponies.id=assignments.pony_id
                 WHERE assignments.child_id=?""",
                 (child["id"],)
             )
@@ -1156,17 +1297,25 @@ def family_page():
 
             for lesson in assigned:
                 st.write(
-                    f"{lesson['jour']} à {lesson['heure']} "
-                    f"— {lesson['niveau']}"
+                    f"{lesson['jour']} à {lesson['heure']} — {lesson['niveau']}"
                 )
+                now_fr = datetime.now(ZoneInfo("Europe/Paris"))
+                today_name = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"][now_fr.weekday()]
+                if lesson["jour"] == today_name and now_fr.hour >= 6:
+                    daily_mount = one("""SELECT p.nom FROM daily_assignments da
+                        JOIN ponies p ON p.id=da.pony_id
+                        WHERE da.child_id=? AND da.lesson_id=? AND da.date_cours=?""",
+                        (child["id"], lesson["id"], now_fr.date().isoformat()))
+                    st.caption("Monture du jour : " + (daily_mount["nom"] if daily_mount else (lesson["poney_habituel"] or "À définir")))
+                else:
+                    st.caption("Monture dévoilée le matin du cours, à partir de 6 h.")
 
     # ---------------- ABSENCES ----------------
 
     with tabs[3]:
-        children = rows(
-            "SELECT * FROM children WHERE family_id=?",
-            (family_id,)
-        )
+        children = ([student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=?", (family_id,)
+        ))
 
         if children:
             with st.form("absence_request"):
@@ -1181,28 +1330,22 @@ def family_page():
                     "Demande",
                     ["Absence", "Rattrapage"]
                 )
-                details = st.text_area(
-                    "Date du cours concerné et explications"
-                )
+                absence_day = st.date_input("Date du cours concerné", value=date.today())
+                details = st.text_area("Précisions (facultatif)")
                 ok = st.form_submit_button("Envoyer la demande")
 
                 if ok:
-                    if not details.strip():
-                        st.error("Précise la date et le cours.")
-                    else:
-                        execute(
-                            """INSERT INTO requests
-                            (family_id,child_id,type,details,created)
-                            VALUES (?,?,?,?,?)""",
-                            (
-                                family_id,
-                                child_names[child_name],
-                                kind,
-                                details,
-                                datetime.now().isoformat()
-                            )
+                    execute(
+                        """INSERT INTO requests
+                        (family_id,child_id,type,details,created,absence_date)
+                        VALUES (?,?,?,?,?,?)""",
+                        (
+                            family_id, child_names[child_name], kind, details,
+                            datetime.now().isoformat(), absence_day.isoformat()
                         )
-                        st.success("Demande envoyée.")
+                    )
+                    st.success("Demande envoyée.")
+                    st.rerun()
         else:
             st.info("Ajoutez d'abord un enfant.")
 
@@ -1210,14 +1353,18 @@ def family_page():
             "Les demandes doivent être envoyées au moins 24 heures avant le cours."
         )
 
-        for req in rows(
-            "SELECT * FROM requests WHERE family_id=? ORDER BY id DESC",
-            (family_id,)
-        ):
+        if is_student:
+            requests_to_show = rows("SELECT * FROM requests WHERE child_id=? ORDER BY id DESC", (student_child["id"],))
+        else:
+            requests_to_show = rows("SELECT * FROM requests WHERE family_id=? ORDER BY id DESC", (family_id,))
+        for req in requests_to_show:
             st.write(
-                req["type"], " — ", req["details"],
-                " — Statut :", req["statut"]
+                req["type"], " — ", req["absence_date"] or "Date non précisée",
+                " — ", req["details"], " — Statut :", req["statut"]
             )
+            if req.get("rattrapage_date"):
+                makeup = one("SELECT jour,heure,niveau FROM lessons WHERE id=?", (req.get("rattrapage_lesson_id"),))
+                st.success("Rattrapage proposé : " + req["rattrapage_date"] + (f" — {makeup['jour']} {makeup['heure']} ({makeup['niveau']})" if makeup else ""))
 
    
     # ---------------- DP ----------------
@@ -1225,10 +1372,9 @@ def family_page():
     with tabs[4]:
         st.subheader("Demander une demi-pension")
 
-        children = rows(
-            "SELECT * FROM children WHERE family_id=?",
-            (family_id,)
-        )
+        children = ([student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=?", (family_id,)
+        ))
 
         lessons = rows(
             "SELECT * FROM lessons ORDER BY jour, heure"
@@ -1351,10 +1497,9 @@ def family_page():
     # ---------------- STAGES ET EVENEMENTS ----------------
 
     with tabs[5]:
-        children = rows(
-            "SELECT * FROM children WHERE family_id=?",
-            (family_id,)
-        )
+        children = ([student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=?", (family_id,)
+        ))
 
         st.subheader("Inscription aux stages")
 
@@ -1435,6 +1580,23 @@ def family_page():
                     )
                     st.success("Inscription envoyée.")
 
+        # ---------------- MES INSCRIPTIONS ET PAIEMENTS STAGES ----------------
+        st.divider()
+        st.subheader("Mes inscriptions aux stages et événements")
+        if is_student:
+            registrations_to_show = rows("SELECT * FROM registrations WHERE child_id=? ORDER BY id DESC", (student_child["id"],))
+        else:
+            registrations_to_show = rows("SELECT * FROM registrations WHERE family_id=? ORDER BY id DESC", (family_id,))
+        if not registrations_to_show:
+            st.caption("Aucune inscription enregistrée pour le moment.")
+        for reg in registrations_to_show:
+            if reg["type"] == "stage":
+                item = one("SELECT nom AS label, date_stage AS date_item FROM stages WHERE id=?", (reg["item_id"],))
+            else:
+                item = one("SELECT nom AS label, date_event AS date_item FROM events WHERE id=?", (reg["item_id"],))
+            if item:
+                st.write(f"{item['label']} — {item['date_item']} — Inscription : {reg['statut']} — Paiement : {reg.get('paiement_statut') or 'À payer'}")
+
     # ---------------- NOTIFICATIONS ----------------
 
     with tabs[6]:
@@ -1451,6 +1613,47 @@ def family_page():
             with st.container(border=True):
                 st.write(notification["message"])
                 st.caption(notification["date_creation"])
+
+    # ---------------- PAIEMENTS ----------------
+    with tabs[7]:
+        st.subheader("Mes paiements")
+        visible_children = [student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=? ORDER BY prenom", (family_id,)
+        )
+        for child in visible_children:
+            st.markdown(f"**{child['prenom']} {child.get('nom') or ''}**")
+            records = rows("SELECT * FROM payments WHERE child_id=? ORDER BY id DESC", (child["id"],))
+            if not records:
+                st.info("Aucun paiement enregistré.")
+            for payment in records:
+                st.write(f"{payment['label']} — {payment['amount']:.2f} € — **{payment['statut']}**")
+
+    # ---------------- SONDAGES ----------------
+    with tabs[8]:
+        st.subheader("Sondages du club")
+        visible_children = [student_child] if is_student else rows(
+            "SELECT * FROM children WHERE family_id=? ORDER BY prenom", (family_id,)
+        )
+        active_polls = rows("SELECT * FROM polls WHERE active=1 ORDER BY id DESC")
+        if not active_polls:
+            st.info("Aucun sondage en cours.")
+        for poll in active_polls:
+            with st.container(border=True):
+                st.write("**" + poll["question"] + "**")
+                options = rows("SELECT * FROM poll_options WHERE poll_id=? ORDER BY id", (poll["id"],))
+                for child in visible_children:
+                    existing_vote = one("SELECT id, option_id FROM poll_votes WHERE poll_id=? AND child_id=?", (poll["id"], child["id"]))
+                    if options:
+                        option_map = {o["option_text"]: o["id"] for o in options}
+                        if existing_vote:
+                            chosen = next((o["option_text"] for o in options if o["id"] == existing_vote["option_id"]), None)
+                            st.success(f"{child['prenom']} : réponse enregistrée — {chosen}")
+                        else:
+                            selected = st.radio(f"Réponse de {child['prenom']}", list(option_map.keys()), key=f"poll_{poll['id']}_{child['id']}")
+                            if st.button("Envoyer ma réponse", key=f"vote_{poll['id']}_{child['id']}"):
+                                execute("INSERT INTO poll_votes (poll_id, option_id, child_id, created_at) VALUES (?,?,?,?) ON CONFLICT (poll_id, child_id) DO UPDATE SET option_id=EXCLUDED.option_id, created_at=EXCLUDED.created_at", (poll["id"], option_map[selected], child["id"], datetime.now().isoformat()))
+                                st.success("Réponse enregistrée.")
+                                st.rerun()
 
 
 def stable_staff_page():
@@ -1513,27 +1716,30 @@ def coach_page():
     # ESPACE COACH
     # =========================================================
     
-    tabs = st.tabs([
-        "Tableau de bord",
-        "Cavaliers",
-        "Poneys",
-        "Planning",
-        "Demi-pension",
-        "Demandes",
-        "Stages",
-        "Événements",
-        "Actualités",
-        "Balades",
-        "Attributions semaine",
-        "Gestion équidés",
-        "Heures des équidés",
-        "Pensions complètes",
-        "Gestion palefreniers",
-        "Sauvegardes"
-    ])    
+    section_titles = [
+        "Tableau de bord", "Cavaliers", "Poneys", "Planning",
+        "Demi-pension", "Demandes / absences", "Stages", "Événements",
+        "Actualités", "Balades", "Attributions du jour + PDF",
+        "Gestion des équidés", "Limites d'heures", "Pensions complètes",
+        "Palefreniers", "Sauvegardes", "Paiements", "Sondages",
+        "Comptes élèves"
+    ]
+    st.header("Espace coach")
+    st.caption("Choisis une rubrique : elle s'ouvre dans une grande fenêtre.")
+    for debut in range(0, len(section_titles), 3):
+        colonnes = st.columns(3)
+        for colonne, index in zip(colonnes, range(debut, min(debut + 3, len(section_titles)))):
+            if colonne.button("●  " + section_titles[index], key=f"coach_menu_{index}", use_container_width=True):
+                st.session_state["coach_open_section"] = index
+                st.rerun()
+
 # ---------------- TABLEAU DE BORD ----------------
 
-    with tabs[0]:
+    @st.dialog("Tableau de bord", width="large")
+    def _coach_section_0():
+        if st.button("← Retour aux rubriques", key="coach_back_0"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         c1, c2, c3, c4 = st.columns(4)
 
@@ -1561,7 +1767,11 @@ def coach_page():
 
 # ---------------- CAVALIERS ----------------
 
-    with tabs[1]:
+    @st.dialog("Cavaliers", width="large")
+    def _coach_section_1():
+        if st.button("← Retour aux rubriques", key="coach_back_1"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Liste des cavaliers")
         st.divider()
@@ -1806,63 +2016,78 @@ def coach_page():
 
                         if enregistrer:
 
-                            pension = one(
-                                """SELECT child_id FROM full_boarding
-                                WHERE pony_id=?
-                                AND statut='Active'
-                                AND date_debut<=?
-                                AND date_fin>=?""",
-                                (
-                                    pony_map[pony_name],
-                                    str(date.today()),
-                                    str(date.today())
+                            target_pony_id = pony_map[pony_name]
+                            target_lesson_id = lesson_map[lesson_name]
+                            target_lesson = one("SELECT duree FROM lessons WHERE id=?", (target_lesson_id,))
+                            duree_cible = int(target_lesson["duree"] or 0) if target_lesson else 0
+                            existing_assignment_id = attribution["assignment_id"] if attribution else None
+                            minutes_deja = equid_weekly_minutes(target_pony_id, existing_assignment_id)
+                            limite_minutes = equid_weekly_limit(target_pony_id)
+                            if minutes_deja + duree_cible > limite_minutes:
+                                st.error(
+                                    f"Attribution bloquée : {pony_name} dépasserait sa limite "
+                                    f"de {limite_minutes / 60:.1f} h par semaine "
+                                    f"({(minutes_deja + duree_cible) / 60:.1f} h prévues). "
+                                    "Modifie la limite dans « Limites d'heures » si nécessaire."
                                 )
-                            )
-
-                            if (
-                                pension
-                                and pension["child_id"] != child["id"]
-                                and not autorisation_exceptionnelle
-                            ):
-
-                                st.warning(
-                                    "Ce cheval est en pension complète. "
-                                    "Coche l'autorisation exceptionnelle "
-                                    "pour continuer."
-                                )
-
                             else:
+                                pension = one(
+                                    """SELECT child_id FROM full_boarding
+                                    WHERE pony_id=?
+                                    AND statut='Active'
+                                    AND date_debut<=?
+                                    AND date_fin>=?""",
+                                    (
+                                        pony_map[pony_name],
+                                        str(date.today()),
+                                        str(date.today())
+                                    )
+                                )
 
-                                if attribution:
+                                if (
+                                    pension
+                                    and pension["child_id"] != child["id"]
+                                    and not autorisation_exceptionnelle
+                                ):
 
-                                    execute(
-                                        """UPDATE assignments
-                                        SET pony_id=?, lesson_id=?
-                                        WHERE id=?""",
-                                        (
-                                            pony_map[pony_name],
-                                            lesson_map[lesson_name],
-                                            attribution["assignment_id"]
-                                        )
+                                    st.warning(
+                                        "Ce cheval est en pension complète. "
+                                        "Coche l'autorisation exceptionnelle "
+                                        "pour continuer."
                                     )
 
                                 else:
 
-                                    execute(
-                                        """INSERT INTO assignments
-                                        (child_id, pony_id, lesson_id)
-                                        VALUES (?, ?, ?)""",
-                                        (
-                                            child["id"],
-                                            pony_map[pony_name],
-                                            lesson_map[lesson_name]
-                                        )
-                                    )
+                                    if attribution:
 
-                                st.success(
-                                    "Poney et cours enregistrés."
-                                )
-                                st.rerun()
+                                        execute(
+                                            """UPDATE assignments
+                                            SET pony_id=?, lesson_id=?
+                                            WHERE id=?""",
+                                            (
+                                                pony_map[pony_name],
+                                                lesson_map[lesson_name],
+                                                attribution["assignment_id"]
+                                            )
+                                        )
+
+                                    else:
+
+                                        execute(
+                                            """INSERT INTO assignments
+                                            (child_id, pony_id, lesson_id)
+                                            VALUES (?, ?, ?)""",
+                                            (
+                                                child["id"],
+                                                pony_map[pony_name],
+                                                lesson_map[lesson_name]
+                                            )
+                                        )
+
+                                    st.success(
+                                        "Poney et cours enregistrés."
+                                    )
+                                    st.rerun()
 
                 # ---------------------------------------------
                 # SUPPRESSION DU CAVALIER
@@ -1908,6 +2133,10 @@ def coach_page():
                             "DELETE FROM registrations WHERE child_id=?",
                             (child["id"],)
                         )
+                        execute("DELETE FROM daily_assignments WHERE child_id=?", (child["id"],))
+                        execute("DELETE FROM payments WHERE child_id=?", (child["id"],))
+                        execute("DELETE FROM poll_votes WHERE child_id=?", (child["id"],))
+                        execute("DELETE FROM student_accounts WHERE child_id=?", (child["id"],))
 
                         execute(
                             "DELETE FROM requests WHERE child_id=?",
@@ -1948,7 +2177,11 @@ def coach_page():
 
     # ---------------- PONEYS ----------------
 
-    with tabs[2]:
+    @st.dialog("Poneys", width="large")
+    def _coach_section_2():
+        if st.button("← Retour aux rubriques", key="coach_back_2"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Ajouter un poney")
 
@@ -2027,7 +2260,11 @@ def coach_page():
 
     # ---------------- PLANNING ----------------
 
-    with tabs[3]:
+    @st.dialog("Planning", width="large")
+    def _coach_section_3():
+        if st.button("← Retour aux rubriques", key="coach_back_3"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Créer un cours hebdomadaire")
 
@@ -2181,7 +2418,11 @@ def coach_page():
 
     # ---------------- DEMI-PENSION ----------------
 
-    with tabs[4]:
+    @st.dialog("Demi-pension", width="large")
+    def _coach_section_4():
+        if st.button("← Retour aux rubriques", key="coach_back_4"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Demandes de demi-pension")
 
@@ -2281,9 +2522,24 @@ def coach_page():
 
     # ---------------- DEMANDES ----------------
 
-    with tabs[5]:
+    @st.dialog("Demandes / absences", width="large")
+    def _coach_section_5():
+        if st.button("← Retour aux rubriques", key="coach_back_5"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Absences et rattrapages")
+        absence_filter_date = st.date_input("Afficher les absents du jour", value=date.today(), key="coach_absence_filter_date")
+        absents_du_jour = rows("""SELECT c.prenom,c.nom,r.statut,r.details
+            FROM requests r JOIN children c ON c.id=r.child_id
+            WHERE r.type='Absence' AND r.absence_date=? ORDER BY c.prenom""", (absence_filter_date.isoformat(),))
+        if absents_du_jour:
+            st.markdown(f"**Absents signalés le {absence_filter_date.strftime('%d/%m/%Y')}**")
+            for absent in absents_du_jour:
+                st.write(f"• {absent['prenom']} {absent['nom'] or ''} — {absent['statut']}")
+        else:
+            st.caption("Aucune absence déclarée pour cette date.")
+        st.divider()
 
         for req in rows("SELECT * FROM requests ORDER BY id DESC"):
 
@@ -2300,50 +2556,49 @@ def coach_page():
                     child["prenom"] if child else "Enfant inconnu"
                 )
 
-                st.write(req["details"])
+                st.write("Date du cours :", req.get("absence_date") or "Non précisée")
+                st.write(req["details"] or "")
                 st.write("Statut :", req["statut"])
-
-                if req["statut"] == "En attente":
-
+                if req["type"] == "Rattrapage":
+                    available_lessons = rows("SELECT id,jour,heure,niveau FROM lessons ORDER BY jour,heure")
+                    if available_lessons:
+                        lesson_map = {f"{x['jour']} - {x['heure']} - {x['niveau']}": x["id"] for x in available_lessons}
+                        selected_makeup = st.selectbox("Cours de rattrapage", list(lesson_map.keys()), key=f"makeup_lesson_{req['id']}")
+                        makeup_date = st.date_input("Date du rattrapage", value=date.today(), key=f"makeup_date_{req['id']}")
+                        if st.button("Affecter ce cours de rattrapage", key=f"assign_makeup_{req['id']}"):
+                            execute("UPDATE requests SET statut='Rattrapage proposé', rattrapage_lesson_id=?, rattrapage_date=? WHERE id=?", (lesson_map[selected_makeup], makeup_date.isoformat(), req["id"]))
+                            notify_family(req["family_id"], f"Un rattrapage vous est proposé le {makeup_date.strftime('%d/%m/%Y')}.")
+                            st.rerun()
+                if req["statut"] == "Rattrapage proposé":
                     a, b = st.columns(2)
-
-                    if a.button(
-                        "Accepter",
-                        key=f"req_yes_{req['id']}"
-                    ):
-
-                        execute(
-                            "UPDATE requests SET statut='Acceptée' WHERE id=?",
-                            (req["id"],)
-                        )
-
-                        notify_family(
-                            req["family_id"],
-                            "Votre demande de " + req["type"] + " a été acceptée."
-                        )
-
+                    if a.button("Valider le rattrapage", key=f"makeup_confirm_{req['id']}"):
+                        execute("UPDATE requests SET statut='Rattrapage validé' WHERE id=?", (req["id"],))
+                        notify_family(req["family_id"], "Votre rattrapage est confirmé.")
+                        st.rerun()
+                    if b.button("Refuser le rattrapage proposé", key=f"makeup_decline_{req['id']}"):
+                        execute("UPDATE requests SET statut='Rattrapage refusé' WHERE id=?", (req["id"],))
+                        notify_family(req["family_id"], "La proposition de rattrapage a été refusée.")
                         st.rerun()
 
-                    if b.button(
-                        "Refuser",
-                        key=f"req_no_{req['id']}"
-                    ):
-
-                        execute(
-                            "UPDATE requests SET statut='Refusée' WHERE id=?",
-                            (req["id"],)
-                        )
-
-                        notify_family(
-                            req["family_id"],
-                            "Votre demande de " + req["type"] + " a été refusée."
-                        )
-
+                if req["statut"] == "En attente":
+                    a, b = st.columns(2)
+                    if req["type"] != "Rattrapage":
+                        if a.button("Accepter", key=f"req_yes_{req['id']}"):
+                            execute("UPDATE requests SET statut='Acceptée' WHERE id=?", (req["id"],))
+                            notify_family(req["family_id"], "Votre demande d'absence a été acceptée.")
+                            st.rerun()
+                    if b.button("Refuser", key=f"req_no_{req['id']}"):
+                        execute("UPDATE requests SET statut='Refusée' WHERE id=?", (req["id"],))
+                        notify_family(req["family_id"], "Votre demande de " + req["type"] + " a été refusée.")
                         st.rerun()
 
     # ---------------- STAGES ----------------
 
-    with tabs[6]:
+    @st.dialog("Stages", width="large")
+    def _coach_section_6():
+        if st.button("← Retour aux rubriques", key="coach_back_6"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Ajouter un stage")
 
@@ -2423,7 +2678,7 @@ def coach_page():
         st.subheader("📋 Liste des inscriptions aux stages")
 
         inscriptions = rows("""
-            SELECT registrations.id,
+            SELECT registrations.id, registrations.paiement_statut,
                    children.prenom,
                    children.nom AS nom_cavalier,
                    families.nom AS famille,
@@ -2449,6 +2704,11 @@ def coach_page():
                 st.write("Famille :", inscription["famille"] or "Inconnue")
                 st.write("Stage :", inscription["stage"])
                 st.write("Date :", inscription["date_stage"])
+                st.write("Paiement :", inscription.get("paiement_statut") or "À payer")
+                statut_paiement = st.selectbox("Statut du paiement", ["À payer", "Payé", "En attente"], key=f"stage_payment_{inscription['id']}")
+                if st.button("Enregistrer le statut", key=f"stage_payment_save_{inscription['id']}"):
+                    execute("UPDATE registrations SET paiement_statut=? WHERE id=?", (statut_paiement, inscription["id"]))
+                    st.rerun()
     # ---------------- CAVALIERS INSCRITS AUX STAGES ----------------
 
         st.divider()
@@ -2502,7 +2762,11 @@ def coach_page():
             st.info("Aucune inscription pour le moment.")    
     # ---------------- EVENEMENTS ----------------
 
-    with tabs[7]:
+    @st.dialog("Événements", width="large")
+    def _coach_section_7():
+        if st.button("← Retour aux rubriques", key="coach_back_7"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Ajouter un concours ou événement")
 
@@ -2558,7 +2822,11 @@ def coach_page():
 
     # ---------------- ACTUALITES ----------------
 
-    with tabs[8]:
+    @st.dialog("Actualités", width="large")
+    def _coach_section_8():
+        if st.button("← Retour aux rubriques", key="coach_back_8"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Rédiger un article")
 
@@ -2618,7 +2886,11 @@ def coach_page():
 
     # ---------------- BALADES ----------------
 
-    with tabs[9]:
+    @st.dialog("Balades", width="large")
+    def _coach_section_9():
+        if st.button("← Retour aux rubriques", key="coach_back_9"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
 
         st.subheader("Demandes de balades")
 
@@ -2671,152 +2943,18 @@ def coach_page():
     
     # ---------------- ATTRIBUTIONS SEMAINE ----------------
 
-    with tabs[10]:
+    @st.dialog("Attributions semaine", width="large")
+    def _coach_section_10():
+        if st.button("← Retour aux rubriques", key="coach_back_10"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.info("Utilise la rubrique « Attributions du jour + PDF » pour choisir une date, attribuer les montures et générer le planning PDF.")
 
-        st.subheader("📅 Planning hebdomadaire des cavaliers et poneys")
-
-        date_choisie = st.date_input(
-            "Choisir la semaine",
-            value=date.today(),
-            key="date_impression_planning"
-        )
-
-        debut_semaine = date_choisie - timedelta(
-            days=date_choisie.weekday()
-        )
-
-        semaine = debut_semaine.isoformat()
-
-        jours = [
-            "Lundi", "Mardi", "Mercredi",
-            "Jeudi", "Vendredi", "Samedi", "Dimanche"
-        ]
-
-        lessons = rows(
-            "SELECT * FROM lessons ORDER BY heure"
-        )
-
-        planning_html = [
-            "<html><head><meta charset='utf-8'>",
-            "<title>Planning AC Équitation</title>",
-            """<style>
-            body {
-                font-family: Arial;
-                padding: 20px;
-                color: #333;
-            }
-            h1 {
-                text-align: center;
-                color: #496044;
-            }
-            h2 {
-                color: #496044;
-                border-bottom: 2px solid #496044;
-                padding-bottom: 5px;
-            }
-            table {
-                width: 100%;
-                border-collapse: collapse;
-                margin-bottom: 20px;
-            }
-            th, td {
-                border: 1px solid #777;
-                padding: 9px;
-                text-align: left;
-            }
-            th {
-                background: #e5eadf;
-            }
-            @media print {
-                body { padding: 5px; }
-            }
-            </style></head><body>""",
-            "<h1>🐴 AC ÉQUITATION</h1>",
-            f"<h2>Planning de la semaine du {semaine}</h2>"
-        ]
-
-        for jour in jours:
-
-            planning_html.append(f"<h2>{jour}</h2>")
-
-            cours_du_jour = [
-                lesson for lesson in lessons
-                if lesson["jour"] == jour
-            ]
-
-            if not cours_du_jour:
-                planning_html.append("<p>Aucun cours.</p>")
-
-            for lesson in cours_du_jour:
-
-                planning_html.append(
-                    f"<h3>{html.escape(str(lesson['heure']))} - "
-                    f"{html.escape(str(lesson['niveau']))}</h3>"
-                )
-
-                planning_html.append("""
-                    <table>
-                    <tr>
-                        <th>Cavalier</th>
-                        <th>Nom de famille</th>
-                        <th>Poney / Cheval</th>
-                    </tr>
-                """)
-
-                cavaliers = rows("""
-                    SELECT DISTINCT
-                        children.prenom,
-                        children.nom AS nom_cavalier,
-                        ponies.nom AS poney
-                    FROM assignments
-                    JOIN children
-                        ON children.id = assignments.child_id
-                    LEFT JOIN ponies
-                        ON ponies.id = assignments.pony_id
-                    WHERE assignments.lesson_id = ?
-                    ORDER BY children.prenom
-                """, (lesson["id"],))
-
-                if cavaliers:
-
-                    for cavalier in cavaliers:
-
-                        planning_html.append(
-                            "<tr><td>"
-                            + html.escape(str(cavalier["prenom"] or ""))
-                            + "</td><td>"
-                            + html.escape(str(cavalier["nom_cavalier"] or ""))
-                            + "</td><td>"
-                            + html.escape(str(cavalier["poney"] or "À définir"))
-                            + "</td></tr>"
-                        )
-
-                else:
-
-                    planning_html.append(
-                        "<tr><td colspan='3'>"
-                        "Aucun cavalier inscrit"
-                        "</td></tr>"
-                    )
-
-                planning_html.append("</table>")
-
-        planning_html.append("</body></html>")
-
-        st.download_button(
-            "📄 Télécharger le planning",
-            data="".join(planning_html),
-            file_name=f"planning_AC_equitation_{semaine}.html",
-            mime="text/html"
-        )
-
-        st.info(
-            "Pour obtenir un PDF : télécharge le planning, "
-            "ouvre-le puis fais Imprimer → Enregistrer en PDF."
-        )
-    # ---------------- GESTION EQUIDES ----------------
-
-    with tabs[11]:
+    @st.dialog("Gestion des équidés", width="large")
+    def _coach_section_11():
+        if st.button("← Retour aux rubriques", key="coach_back_11"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
         st.subheader("Gestion des chevaux et poneys")
 
         equides = rows("SELECT * FROM ponies ORDER BY nom")
@@ -2849,6 +2987,8 @@ def coach_page():
                         "DELETE FROM pony_assignments WHERE pony_id=?",
                         (equide["id"],)
                     )
+                    execute("DELETE FROM daily_assignments WHERE pony_id=?", (equide["id"],))
+                    execute("DELETE FROM equid_weekly_limits WHERE pony_id=?", (equide["id"],))
 
                     # Supprimer l'équidé
                     execute(
@@ -2863,17 +3003,32 @@ def coach_page():
     
     # ---------------- HEURES DES EQUIDES ----------------
 
-    with tabs[12]:
+    @st.dialog("Limites d'heures", width="large")
+    def _coach_section_12():
+        if st.button("← Retour aux rubriques", key="coach_back_12"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.subheader("Définir la limite hebdomadaire de chaque équidé")
+        for equide_limit in rows("SELECT id,nom FROM ponies WHERE actif=1 ORDER BY nom"):
+            current_limit = equid_weekly_limit(equide_limit["id"])
+            col1, col2 = st.columns([2,1])
+            col1.write("**" + equide_limit["nom"] + "**")
+            new_limit = col2.number_input("Maximum (heures / semaine)", min_value=0.5, max_value=60.0, value=current_limit/60, step=0.5, key=f"limit_hours_{equide_limit['id']}")
+            if st.button("Enregistrer la limite", key=f"save_limit_{equide_limit['id']}"):
+                execute("INSERT INTO equid_weekly_limits (pony_id,max_minutes) VALUES (?,?) ON CONFLICT (pony_id) DO UPDATE SET max_minutes=EXCLUDED.max_minutes", (equide_limit["id"], int(new_limit*60)))
+                st.success("Limite enregistrée pour " + equide_limit["nom"] + ".")
+                st.rerun()
+        st.divider()
         st.header("Heures hebdomadaires des équidés")
 
         heures = rows("""
-            SELECT
-                p.nom AS equide,
-                COUNT(a.id) AS nombre_cours,
-                SUM(COALESCE(l.duree, 0)) AS minutes
-            FROM assignments a
-            JOIN ponies p ON p.id = a.pony_id
-            JOIN lessons l ON l.id = a.lesson_id
+            SELECT p.id AS pony_id, p.nom AS equide,
+                   COUNT(a.id) AS nombre_cours,
+                   COALESCE(SUM(COALESCE(l.duree, 0)), 0) AS minutes
+            FROM ponies p
+            LEFT JOIN assignments a ON a.pony_id = p.id
+            LEFT JOIN lessons l ON l.id = a.lesson_id
+            WHERE COALESCE(p.actif, 1)=1
             GROUP BY p.id, p.nom
             ORDER BY p.nom
         """)
@@ -2890,11 +3045,15 @@ def coach_page():
 
             for h in heures:
                 minutes = h["minutes"] or 0
+                limite = equid_weekly_limit(h["pony_id"])
                 st.write(
                     f"**{h['equide']}** : "
                     f"{minutes / 60:.2f} h — "
-                    f"{h['nombre_cours']} cours"
+                    f"{h['nombre_cours']} cours — limite : {limite/60:.1f} h — "
+                    f"reste : {max(0, limite-minutes)/60:.1f} h"
                 )
+                if minutes > limite:
+                    st.warning(f"{h['equide']} dépasse actuellement sa limite hebdomadaire. Les nouvelles attributions sont bloquées jusqu'à ajustement de la répartition ou de la limite.")
 
             import io
             from reportlab.lib import colors
@@ -2958,7 +3117,11 @@ def coach_page():
     
     # ---------------- PENSIONS COMPLETES ----------------
 
-    with tabs[13]:
+    @st.dialog("Pensions complètes", width="large")
+    def _coach_section_13():
+        if st.button("← Retour aux rubriques", key="coach_back_13"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
         st.header("🐴 Gestion des pensions complètes")
 
         enfants = rows(
@@ -3063,7 +3226,11 @@ def coach_page():
     # GESTION DES PALEFRENIERS
     # =========================================================
 
-    with tabs[14]:
+    @st.dialog("Palefreniers", width="large")
+    def _coach_section_14():
+        if st.button("← Retour aux rubriques", key="coach_back_14"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
         st.header("🐴 Gestion des palefreniers")
 
         st.subheader("Créer un compte")
@@ -3111,7 +3278,11 @@ def coach_page():
     # SAUVEGARDES ET RESTAURATION
     # =========================================================
 
-    with tabs[15]:
+    @st.dialog("Sauvegardes", width="large")
+    def _coach_section_15():
+        if st.button("← Retour aux rubriques", key="coach_back_15"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
         st.header("💾 Sauvegardes AC Équitation")
         st.write(
             "Les modifications sont enregistrées directement dans Supabase. "
@@ -3179,6 +3350,207 @@ def coach_page():
 # =========================================================
 # CREATION DES COMPTES COACHS
 # =========================================================
+    @st.dialog("Paiements", width="large")
+    def _coach_section_16():
+        if st.button("← Retour aux rubriques", key="coach_back_16"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.subheader("Créer et suivre les paiements")
+        children_pay = rows("SELECT id, prenom, nom FROM children ORDER BY prenom")
+        if children_pay:
+            child_map = {f"{c['prenom']} {c['nom'] or ''} (#{c['id']})": c["id"] for c in children_pay}
+            with st.form("create_payment_record"):
+                who = st.selectbox("Cavalier", list(child_map.keys()))
+                kind = st.selectbox("Type", ["Cours", "Stage", "Autre"])
+                label = st.text_input("Libellé", placeholder="Ex. Forfait cours de novembre")
+                amount = st.number_input("Montant (€)", min_value=0.0, step=5.0)
+                due = st.date_input("Date limite", value=date.today())
+                create = st.form_submit_button("Créer le paiement")
+            if create:
+                if not label.strip():
+                    st.error("Ajoute un libellé.")
+                else:
+                    execute("INSERT INTO payments (child_id,type,label,amount,statut,date_echeance,created_at) VALUES (?,?,?,?,?,?,?)", (child_map[who], kind, label.strip(), amount, "À payer", due.isoformat(), datetime.now().isoformat()))
+                    st.success("Paiement ajouté.")
+                    st.rerun()
+        st.divider()
+        for pay in rows("SELECT payments.*, children.prenom, children.nom AS nom_cavalier FROM payments JOIN children ON children.id=payments.child_id ORDER BY payments.id DESC"):
+            with st.container(border=True):
+                st.write(f"**{pay['prenom']} {pay['nom_cavalier'] or ''}** — {pay['label']} — {float(pay['amount'] or 0):.2f} €")
+                st.write("Statut :", pay["statut"], " | Échéance :", pay["date_echeance"] or "Non définie")
+                new_status = st.selectbox("Statut du règlement", ["À payer", "Payé", "En attente", "Annulé"], index=["À payer", "Payé", "En attente", "Annulé"].index(pay["statut"] if pay["statut"] in ["À payer", "Payé", "En attente", "Annulé"] else "À payer"), key=f"pay_status_{pay['id']}")
+                if st.button("Enregistrer le statut", key=f"save_pay_{pay['id']}"):
+                    execute("UPDATE payments SET statut=? WHERE id=?", (new_status, pay["id"]))
+                    st.rerun()
+
+    @st.dialog("Sondages", width="large")
+    def _coach_section_17():
+        if st.button("← Retour aux rubriques", key="coach_back_17"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.subheader("Créer un sondage")
+        with st.form("create_poll"):
+            question = st.text_input("Question du sondage")
+            options_text = st.text_area("Réponses possibles (une par ligne)", placeholder="Oui\nNon\nJe ne sais pas")
+            publish = st.form_submit_button("Publier le sondage")
+        if publish:
+            options = [x.strip() for x in options_text.splitlines() if x.strip()]
+            if not question.strip() or len(options) < 2:
+                st.error("Il faut une question et au moins deux réponses.")
+            else:
+                poll_id = insert_id("INSERT INTO polls (question,active,created_at) VALUES (?,1,?) RETURNING id", (question.strip(), datetime.now().isoformat()))
+                for option in options:
+                    execute("INSERT INTO poll_options (poll_id,option_text) VALUES (?,?)", (poll_id, option))
+                st.success("Sondage publié.")
+                st.rerun()
+        st.divider()
+        st.subheader("Sondages et résultats")
+        for poll in rows("SELECT * FROM polls ORDER BY id DESC"):
+            with st.container(border=True):
+                st.write("**" + poll["question"] + "**")
+                options = rows("SELECT * FROM poll_options WHERE poll_id=? ORDER BY id", (poll["id"],))
+                for option in options:
+                    count = one("SELECT COUNT(*) AS n FROM poll_votes WHERE poll_id=? AND option_id=?", (poll["id"], option["id"]))["n"]
+                    st.write(f"{option['option_text']} : {count} réponse(s)")
+                if st.button("Clôturer / rouvrir", key=f"toggle_poll_{poll['id']}"):
+                    execute("UPDATE polls SET active=? WHERE id=?", (0 if poll["active"] else 1, poll["id"]))
+                    st.rerun()
+                votes = rows("SELECT children.prenom, children.nom, poll_options.option_text FROM poll_votes JOIN children ON children.id=poll_votes.child_id JOIN poll_options ON poll_options.id=poll_votes.option_id WHERE poll_votes.poll_id=? ORDER BY children.prenom", (poll["id"],))
+                if votes:
+                    st.caption("Réponses enregistrées :")
+                    for vote in votes:
+                        st.write(f"{vote['prenom']} {vote['nom'] or ''} — {vote['option_text']}")
+
+    @st.dialog("Comptes élèves", width="large")
+    def _coach_section_18():
+        if st.button("← Retour aux rubriques", key="coach_back_18"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.subheader("Créer les codes d'accès des élèves")
+        st.info("L'élève se connectera avec son prénom + nom, son cours habituel et le code individuel fourni par le coach.")
+        pupils = rows("SELECT DISTINCT ON (c.id) c.id,c.prenom,c.nom,l.jour,l.heure,l.niveau FROM children c LEFT JOIN assignments a ON a.child_id=c.id LEFT JOIN lessons l ON l.id=a.lesson_id ORDER BY c.id, a.id DESC")
+        for pupil in pupils:
+            with st.container(border=True):
+                st.write(f"**{pupil['prenom']} {pupil['nom'] or ''}** — {pupil['jour'] or 'Cours non défini'} {pupil['heure'] or ''} {pupil['niveau'] or ''}")
+                existing = one("SELECT child_id FROM student_accounts WHERE child_id=?", (pupil["id"],))
+                button_label = "Réinitialiser le code élève" if existing else "Créer un code élève"
+                if st.button(button_label, key=f"make_pin_{pupil['id']}"):
+                    pin = str(secrets.randbelow(900000) + 100000)
+                    execute("INSERT INTO student_accounts (child_id,pin_hash) VALUES (?,?) ON CONFLICT (child_id) DO UPDATE SET pin_hash=EXCLUDED.pin_hash", (pupil["id"], hash_password(pin)))
+                    st.session_state[f"new_pin_{pupil['id']}"] = pin
+                    st.rerun()
+                if st.session_state.get(f"new_pin_{pupil['id']}"):
+                    st.success("Code à transmettre à l'élève : " + st.session_state[f"new_pin_{pupil['id']}"])
+                elif existing:
+                    st.caption("Un code existe déjà. Tu peux le réinitialiser si l'élève l'a perdu.")
+
+    @st.dialog("Attributions du jour + PDF", width="large")
+    def _coach_daily_assignments():
+        if st.button("← Retour aux rubriques", key="coach_back_daily"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+        st.subheader("Attributions des cavaliers pour une date")
+        selected_date = st.date_input("Choisir la date", value=date.today(), key="daily_assign_date")
+        jours_fr = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
+        jour = jours_fr[selected_date.weekday()]
+        daily_lessons = rows("SELECT * FROM lessons WHERE jour=? ORDER BY heure", (jour,))
+        st.caption(f"Cours du {jour} {selected_date.strftime('%d/%m/%Y')}")
+        if not daily_lessons:
+            st.info("Aucun cours prévu ce jour-là.")
+        for lesson in daily_lessons:
+            st.markdown(f"### {lesson['heure']} — {lesson['niveau']} ({lesson['duree']} min)")
+            pupils = rows("""SELECT c.id,c.prenom,c.nom,a.pony_id FROM assignments a JOIN children c ON c.id=a.child_id WHERE a.lesson_id=? ORDER BY c.prenom""", (lesson["id"],))
+            if not pupils:
+                st.info("Aucun cavalier inscrit à ce cours.")
+                continue
+            equides = rows("SELECT id,nom FROM ponies WHERE actif=1 ORDER BY nom")
+            if not equides:
+                st.warning("Ajoute d'abord des poneys ou chevaux.")
+                continue
+            pony_map = {e["nom"]: e["id"] for e in equides}
+            with st.form(f"daily_form_{selected_date}_{lesson['id']}"):
+                selections = {}
+                st.write("| Cavalier | Poney / cheval |")
+                for pupil in pupils:
+                    current = one("SELECT pony_id FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
+                    current_id = current["pony_id"] if current else pupil["pony_id"]
+                    labels = ["À attribuer"] + list(pony_map.keys())
+                    default_label = next((name for name, pid in pony_map.items() if pid == current_id), "À attribuer")
+                    col_rider, col_mount = st.columns([1, 2])
+                    col_rider.write(f"**{pupil['prenom']} {pupil['nom'] or ''}**")
+                    choice = col_mount.selectbox("Poney / cheval", labels, index=labels.index(default_label), key=f"daily_{selected_date}_{lesson['id']}_{pupil['id']}", label_visibility="collapsed")
+                    selections[pupil["id"]] = (choice, current_id)
+                save = st.form_submit_button("Enregistrer toutes les attributions de ce cours")
+            if save:
+                errors = []
+                projected = {}
+                for equide in equides:
+                    projected[equide["id"]] = equid_weekly_minutes(equide["id"])
+                # Remplace, pour chaque cavalier de ce cours, sa monture habituelle par celle choisie.
+                for child_id, (choice, previous_id) in selections.items():
+                    if choice == "À attribuer":
+                        continue
+                    current_regular = one("SELECT pony_id FROM assignments WHERE child_id=? AND lesson_id=? ORDER BY id DESC LIMIT 1", (child_id, lesson["id"]))
+                    if current_regular and current_regular["pony_id"]:
+                        projected[current_regular["pony_id"]] = projected.get(current_regular["pony_id"], 0) - int(lesson["duree"] or 0)
+                    pony_id = pony_map[choice]
+                    projected[pony_id] = projected.get(pony_id, 0) + int(lesson["duree"] or 0)
+                for equide in equides:
+                    used = projected.get(equide["id"], 0)
+                    limit = equid_weekly_limit(equide["id"])
+                    if used > limit:
+                        errors.append(f"{equide['nom']} : limite de {limit/60:.1f} h dépassée ({used/60:.1f} h prévues).")
+                if errors:
+                    for error in errors: st.error(error)
+                else:
+                    for child_id, (choice, previous_id) in selections.items():
+                        if choice == "À attribuer":
+                            execute("DELETE FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], child_id))
+                        else:
+                            execute("""INSERT INTO daily_assignments (date_cours,lesson_id,child_id,pony_id) VALUES (?,?,?,?) ON CONFLICT (date_cours,lesson_id,child_id) DO UPDATE SET pony_id=EXCLUDED.pony_id""", (selected_date.isoformat(), lesson["id"], child_id, pony_map[choice]))
+                    st.success("Attributions enregistrées.")
+                    st.rerun()
+        st.divider()
+        st.subheader("Générer le planning PDF de la journée")
+        import io
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        buffer = io.BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=A4, title="Planning AC Equitation")
+        styles = getSampleStyleSheet()
+        story = [Paragraph("AC ÉQUITATION — Planning des cours", styles["Title"]), Paragraph(selected_date.strftime("%d/%m/%Y"), styles["Heading2"]), Spacer(1, 12)]
+        for lesson in daily_lessons:
+            story.append(Paragraph(f"{lesson['heure']} — {lesson['niveau']}", styles["Heading3"]))
+            data = [["Prénom du cavalier", "Poney / cheval"]]
+            pupils = rows("""SELECT c.id,c.prenom,a.pony_id FROM assignments a JOIN children c ON c.id=a.child_id WHERE a.lesson_id=? ORDER BY c.prenom""", (lesson["id"],))
+            for pupil in pupils:
+                daily = one("SELECT pony_id FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
+                pony_id = daily["pony_id"] if daily else pupil["pony_id"]
+                pony = one("SELECT nom FROM ponies WHERE id=?", (pony_id,)) if pony_id else None
+                data.append([pupil["prenom"], pony["nom"] if pony else "À définir"])
+            if len(data) == 1: data.append(["Aucun cavalier inscrit", "—"])
+            table = Table(data, colWidths=[220, 220], repeatRows=1)
+            table.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1768AC")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),0.5,colors.grey),("PADDING",(0,0),(-1,-1),7)]))
+            story.extend([table, Spacer(1, 10)])
+        doc.build(story)
+        st.download_button("📄 Télécharger le planning PDF", buffer.getvalue(), file_name=f"planning_AC_Equitation_{selected_date.isoformat()}.pdf", mime="application/pdf", key="download_daily_planning_pdf")
+
+    # Dispatch : la fenêtre sélectionnée est affichée après définition des rubriques.
+    opened = st.session_state.get("coach_open_section")
+    section_functions = {
+        0:_coach_section_0, 1:_coach_section_1, 2:_coach_section_2,
+        3:_coach_section_3, 4:_coach_section_4, 5:_coach_section_5,
+        6:_coach_section_6, 7:_coach_section_7, 8:_coach_section_8,
+        9:_coach_section_9, 10:_coach_daily_assignments,
+        11:_coach_section_11, 12:_coach_section_12, 13:_coach_section_13,
+        14:_coach_section_14, 15:_coach_section_15, 16:_coach_section_16,
+        17:_coach_section_17, 18:_coach_section_18
+    }
+    if opened in section_functions:
+        section_functions[opened]()
+
 
 def coach_registration_page():
 
