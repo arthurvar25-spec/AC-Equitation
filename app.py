@@ -8,6 +8,8 @@ import hashlib
 import secrets
 import json
 import html
+import urllib.request
+import urllib.error
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -733,6 +735,20 @@ def init_db():
     db.commit()
 
 init_db()
+# Bibliothèque des cours personnels des coachs (PostgreSQL / Supabase).
+db.execute("""CREATE TABLE IF NOT EXISTS coach_personal_courses (
+    id BIGSERIAL PRIMARY KEY,
+    coach_id BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    discipline TEXT DEFAULT '',
+    galop TEXT DEFAULT '',
+    niveau TEXT DEFAULT '',
+    nb_cavaliers INTEGER DEFAULT 1,
+    duree INTEGER DEFAULT 45,
+    contenu TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+)""")
+db.commit()
 migrate_legacy_sqlite()
 
 def equid_weekly_minutes(pony_id, exclude_assignment_id=None):
@@ -1722,7 +1738,7 @@ def coach_page():
         "Actualités", "Balades", "Attributions du jour + PDF",
         "Gestion des équidés", "Limites d'heures", "Pensions complètes",
         "Palefreniers", "Sauvegardes", "Paiements", "Sondages",
-        "Comptes élèves"
+        "Comptes élèves", "Mes cours personnels", "IA – Générateur d’exercices"
     ]
     st.header("Espace coach")
     st.caption("Choisis une rubrique : elle s'ouvre dans une grande fenêtre.")
@@ -3537,6 +3553,115 @@ def coach_page():
         doc.build(story)
         st.download_button("📄 Télécharger le planning PDF", buffer.getvalue(), file_name=f"planning_AC_Equitation_{selected_date.isoformat()}.pdf", mime="application/pdf", key="download_daily_planning_pdf")
 
+    # ---------------- COURS PERSONNELS DU COACH ----------------
+    @st.dialog("Mes cours personnels", width="large")
+    def _coach_personal_courses():
+        if st.button("← Retour aux rubriques", key="coach_back_personal_courses"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+
+        coach_id = int(st.session_state.user_id)
+        st.subheader("Créer et enregistrer un cours")
+        with st.form("coach_personal_course_form"):
+            title = st.text_input("Titre du cours", placeholder="Ex. Parcours de précision")
+            discipline = st.selectbox("Discipline", ["Obstacle", "Dressage", "Équifun", "Jeux à poney", "Travail à pied", "Mise en selle", "Voltige", "Balade", "Plat", "Autre"])
+            galop = st.selectbox("Galop visé", ["Débutant", "Galop 1", "Galop 2", "Galop 3", "Galop 4", "Galop 5", "Galop 6", "Galop 7", "Niveaux mélangés"])
+            niveau = st.selectbox("Niveau réel du groupe", ["Débutants", "En progression", "Confirmés", "Niveaux mélangés"])
+            nb = st.number_input("Nombre de cavaliers", min_value=1, max_value=20, value=6)
+            duree = st.number_input("Durée (minutes)", min_value=10, max_value=120, value=45, step=5)
+            contenu = st.text_area("Contenu / déroulement", height=220, placeholder="Objectifs, matériel, installation, consignes, déroulement, variantes et sécurité…")
+            save_course = st.form_submit_button("💾 Enregistrer mon cours", use_container_width=True)
+        if save_course:
+            if not title.strip() or not contenu.strip():
+                st.error("Ajoute au minimum un titre et le contenu du cours.")
+            else:
+                execute("""INSERT INTO coach_personal_courses
+                    (coach_id,title,discipline,galop,niveau,nb_cavaliers,duree,contenu)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (coach_id,title.strip(),discipline,galop,niveau,int(nb),int(duree),contenu.strip()))
+                st.success("Cours enregistré dans tes cours personnels !")
+                st.rerun()
+
+        st.divider()
+        st.subheader("Mes cours enregistrés")
+        saved = rows("SELECT * FROM coach_personal_courses WHERE coach_id=? ORDER BY created_at DESC", (coach_id,))
+        if not saved:
+            st.info("Tu n’as pas encore enregistré de cours.")
+        for course in saved:
+            with st.expander(f"{course['title']} — {course['discipline']} · {course['galop']}"):
+                st.caption(f"{course['nb_cavaliers']} cavaliers · {course['duree']} min · {course['niveau']}")
+                st.text_area("Contenu", value=course["contenu"], height=180, key=f"personal_course_content_{course['id']}")
+                if st.button("Supprimer ce cours", key=f"delete_personal_course_{course['id']}"):
+                    execute("DELETE FROM coach_personal_courses WHERE id=? AND coach_id=?", (course["id"],coach_id))
+                    st.success("Cours supprimé.")
+                    st.rerun()
+
+    # ---------------- IA : GENERATEUR D'EXERCICES ----------------
+    @st.dialog("IA – Générateur d’exercices", width="large")
+    def _coach_ai_exercise():
+        if st.button("← Retour aux rubriques", key="coach_back_ai_exercise"):
+            st.session_state["coach_open_section"] = None
+            st.rerun()
+
+        st.write("Décris ton groupe : l’IA préparera un exercice adapté, que tu pourras modifier puis enregistrer.")
+        with st.form("coach_ai_exercise_form"):
+            galop = st.selectbox("Galop demandé", ["Débutant", "Galop 1", "Galop 2", "Galop 3", "Galop 4", "Galop 5", "Galop 6", "Galop 7", "Niveaux mélangés"])
+            discipline = st.selectbox("Discipline", ["Obstacle", "Dressage", "Équifun", "Jeux à poney", "Travail à pied", "Mise en selle", "Voltige", "Balade", "Plat", "Autre"])
+            niveau = st.selectbox("Niveau des cavaliers", ["Débutants", "En progression", "Confirmés", "Niveaux mélangés"])
+            nb = st.number_input("Nombre de cavaliers", min_value=1, max_value=20, value=6)
+            duree = st.number_input("Durée souhaitée (minutes)", min_value=10, max_value=120, value=45, step=5)
+            contraintes = st.text_area("Contraintes / matériel disponible (facultatif)", placeholder="Ex. carrière 20×40 m, 6 plots, pas de barres…")
+            generate = st.form_submit_button("✨ Générer l’exercice", use_container_width=True)
+
+        if generate:
+            api_key = st.secrets.get("OPENAI_API_KEY", "")
+            if not api_key:
+                st.error("La clé IA n’est pas configurée. Dans Streamlit Community Cloud, ouvre Settings → Secrets et ajoute OPENAI_API_KEY = \"ta_clé_API\". Ne colle jamais ta clé dans le code ou dans le chat.")
+            else:
+                prompt = f"Crée un exercice d'équitation en français, pour un coach de club. Galop : {galop}. Discipline : {discipline}. Niveau du groupe : {niveau}. Nombre : {int(nb)} cavaliers. Durée : {int(duree)} minutes. Contraintes : {contraintes or 'aucune précisée'}. Donne un titre, objectifs, matériel, installation, consignes, déroulement minuté, critères de réussite, une variante plus facile et une plus difficile, et les consignes de sécurité. Exercice concret et réaliste, adapté au niveau, sans demander de comportement dangereux. N'invente pas de certification. Ne demande aucune donnée personnelle sur les élèves."
+                try:
+                    payload = json.dumps({"model":"gpt-4.1-mini","input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}]}, ensure_ascii=False).encode("utf-8")
+                    req = urllib.request.Request("https://api.openai.com/v1/responses", data=payload, headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=60) as response:
+                        result = json.loads(response.read().decode("utf-8"))
+                    parts = []
+                    for item in result.get("output", []):
+                        for content in item.get("content", []):
+                            if content.get("type") == "output_text":
+                                parts.append(content.get("text", ""))
+                    generated = "\n".join(parts).strip()
+                    if not generated:
+                        st.error("L’IA n’a pas renvoyé de texte. Réessaie.")
+                    else:
+                        st.session_state["coach_ai_generated"] = generated
+                        st.session_state["coach_ai_meta"] = {"galop":galop,"discipline":discipline,"niveau":niveau,"nb":int(nb),"duree":int(duree)}
+                        st.rerun()
+                except urllib.error.HTTPError as e:
+                    detail = e.read().decode("utf-8", errors="ignore")[:500]
+                    st.error(f"Erreur de l’API IA ({e.code}). Vérifie la clé et les crédits disponibles. {detail}")
+                except Exception as e:
+                    st.error(f"Impossible de contacter l’IA : {e}")
+
+        generated = st.session_state.get("coach_ai_generated", "")
+        if generated:
+            st.divider()
+            st.subheader("Exercice généré — modifiable")
+            edited = st.text_area("Tu peux corriger ou compléter l’exercice avant de l’enregistrer", value=generated, height=420, key="coach_ai_editable")
+            meta = st.session_state.get("coach_ai_meta", {})
+            title = st.text_input("Titre à enregistrer", value="Exercice IA — " + str(meta.get("discipline", "Équitation")), key="coach_ai_title")
+            if st.button("💾 Enregistrer dans mes cours personnels", use_container_width=True, key="coach_ai_save"):
+                if not title.strip() or not edited.strip():
+                    st.error("Le titre et le contenu sont nécessaires.")
+                else:
+                    execute("""INSERT INTO coach_personal_courses
+                        (coach_id,title,discipline,galop,niveau,nb_cavaliers,duree,contenu)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                        (int(st.session_state.user_id),title.strip(),meta.get("discipline",""),meta.get("galop",""),meta.get("niveau",""),int(meta.get("nb",1)),int(meta.get("duree",45)),edited.strip()))
+                    st.success("Exercice enregistré dans tes cours personnels !")
+                    st.session_state.pop("coach_ai_generated", None)
+                    st.session_state.pop("coach_ai_meta", None)
+                    st.rerun()
+
     # Dispatch : la fenêtre sélectionnée est affichée après définition des rubriques.
     opened = st.session_state.get("coach_open_section")
     section_functions = {
@@ -3546,7 +3671,8 @@ def coach_page():
         9:_coach_section_9, 10:_coach_daily_assignments,
         11:_coach_section_11, 12:_coach_section_12, 13:_coach_section_13,
         14:_coach_section_14, 15:_coach_section_15, 16:_coach_section_16,
-        17:_coach_section_17, 18:_coach_section_18
+        17:_coach_section_17, 18:_coach_section_18,
+        19:_coach_personal_courses, 20:_coach_ai_exercise
     }
     if opened in section_functions:
         section_functions[opened]()
