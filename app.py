@@ -8,8 +8,6 @@ import hashlib
 import secrets
 import json
 import html
-import urllib.request
-import urllib.error
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -3596,14 +3594,14 @@ def coach_page():
                     st.success("Cours supprimé.")
                     st.rerun()
 
-    # ---------------- IA : GENERATEUR D'EXERCICES ----------------
-    @st.dialog("IA – Générateur d’exercices", width="large")
+    # ---------------- GENERATEUR GRATUIT D'EXERCICES ----------------
+    @st.dialog("Générateur gratuit d’exercices", width="large")
     def _coach_ai_exercise():
         if st.button("← Retour aux rubriques", key="coach_back_ai_exercise"):
             st.session_state["coach_open_section"] = None
             st.rerun()
 
-        st.write("Décris ton groupe : l’IA préparera un exercice adapté, que tu pourras modifier puis enregistrer.")
+        st.write("Génère un exercice directement dans AC Équitation, sans clé API ni crédits. Tu peux ensuite le modifier et l’enregistrer.")
         with st.form("coach_ai_exercise_form"):
             galop = st.selectbox("Galop demandé", ["Débutant", "Galop 1", "Galop 2", "Galop 3", "Galop 4", "Galop 5", "Galop 6", "Galop 7", "Niveaux mélangés"])
             discipline = st.selectbox("Discipline", ["Obstacle", "Dressage", "Équifun", "Jeux à poney", "Travail à pied", "Mise en selle", "Voltige", "Balade", "Plat", "Autre"])
@@ -3611,36 +3609,81 @@ def coach_page():
             nb = st.number_input("Nombre de cavaliers", min_value=1, max_value=20, value=6)
             duree = st.number_input("Durée souhaitée (minutes)", min_value=10, max_value=120, value=45, step=5)
             contraintes = st.text_area("Contraintes / matériel disponible (facultatif)", placeholder="Ex. carrière 20×40 m, 6 plots, pas de barres…")
-            generate = st.form_submit_button("✨ Générer l’exercice", use_container_width=True)
+            generate = st.form_submit_button("✨ Générer l’exercice gratuitement", use_container_width=True)
 
         if generate:
-            api_key = st.secrets.get("OPENAI_API_KEY", "")
-            if not api_key:
-                st.error("La clé IA n’est pas configurée. Dans Streamlit Community Cloud, ouvre Settings → Secrets et ajoute OPENAI_API_KEY = \"ta_clé_API\". Ne colle jamais ta clé dans le code ou dans le chat.")
+            # Bibliothèque locale : aucune requête Internet ni clé API.
+            exercise_library = {
+                "Obstacle": [
+                    ("Le parcours des lignes", "6 à 8 plots et 3 à 5 barres au sol", "Installe une ligne de plots pour matérialiser le départ, puis trois dispositifs simples : barres au sol espacées, passage entre deux plots et grande courbe. Pour les niveaux adaptés, les barres peuvent être relevées très bas sous la supervision du coach.", "Les cavaliers réalisent d’abord chaque dispositif séparément au pas, puis enchaînent à l’allure adaptée. Le coach observe la régularité, la direction et la préparation avant chaque dispositif. Faire passer les cavaliers un par un avec une distance suffisante.", "Réduire le nombre de dispositifs et rester au pas. | Ajouter une transition ou une courbe plus précise, sans augmenter la hauteur."),
+                    ("Les barres de rythme", "4 à 6 barres au sol et des plots", "Prépare une ligne droite avec des barres au sol adaptées à la taille des poneys/chevaux, puis une grande boucle de retour. Le coach vérifie l’espacement avant le passage.", "Les cavaliers abordent la ligne dans une allure régulière, regardent loin et gardent une trajectoire droite. Ils repassent ensuite en décrivant la boucle. Ne pas chercher à accélérer pour franchir les barres.", "Passer une seule barre au sol. | Ajouter une seconde ligne ou demander une transition avant/après."),
+                    ("Le petit parcours précis", "4 plots et 2 barres au sol", "Installe un parcours avec une ligne droite, une courbe large, un passage entre deux plots et deux barres au sol. Laisse un espace de sécurité entre les ateliers.", "Chaque cavalier effectue le parcours à son rythme. Le coach donne un objectif unique à chaque passage : regarder la sortie, garder une allure constante ou préparer la courbe. Alterner les sens seulement si la piste est libre.", "Élargir les courbes et retirer les barres. | Ajouter un changement de direction plus précis ou une transition."),
+                ],
+                "Dressage": [
+                    ("Les figures dans les lettres", "Plots ou lettres de manège", "Repère les lettres principales et prépare un grand cercle, une diagonale et une ligne droite. Garde des trajectoires assez larges pour le niveau du groupe.", "Les cavaliers réalisent une figure à la fois, puis les enchaînent. Le coach demande de regarder vers la sortie de la figure, de préparer le changement de direction et de conserver une allure régulière.", "Faire les figures au pas avec un tracé simplifié. | Enchaîner deux figures avec une transition précise."),
+                    ("Transitions aux repères", "Lettres du manège ou 4 plots", "Choisis quatre repères faciles à voir autour de la carrière. Définis une transition simple à chaque repère, adaptée au niveau.", "Les cavaliers préparent la transition avant d’arriver au repère, puis vérifient que l’allure reste stable. Espacer les demandes et laisser le temps de récupérer.", "Faire uniquement pas-arrêt-pas. | Ajouter des transitions trot-pas ou des variations d’amplitude selon le niveau."),
+                    ("Le cercle régulier", "2 à 4 plots", "Place deux plots pour visualiser le diamètre d’un grand cercle. Le coach choisit un cercle adapté à l’espace et au niveau du cheval.", "Les cavaliers suivent le cercle en regardant leur trajectoire, sans tirer sur les rênes. Le coach observe la régularité du tracé et l’équilibre, puis change de main après une pause.", "Tracer un grand cercle au pas. | Enchaîner cercle et ligne droite avec une transition."),
+                ],
+                "Équifun": [
+                    ("Les 4 ateliers", "Plots, cerceaux, barres au sol, objet léger", "Crée quatre ateliers : slalom large, passage entre plots, barre au sol et dépôt d’un objet dans un panier. Vérifie que chaque atelier est stable et sans angle dangereux.", "Les cavaliers découvrent les ateliers au pas. Ils réalisent ensuite un circuit, un cavalier à la fois, en privilégiant la précision et le calme plutôt que la vitesse.", "Faire deux ateliers seulement et accompagner les débutants. | Ajouter un choix de parcours ou une transition entre deux ateliers."),
+                    ("La mission des couleurs", "Plots de 3 ou 4 couleurs", "Dispose des plots colorés sur un grand espace. Associe chaque couleur à une action simple : tourner, marcher, s’arrêter ou passer entre deux plots.", "Le coach annonce une couleur. Les cavaliers cherchent le repère et réalisent l’action annoncée en gardant leurs distances. Change les consignes progressivement.", "Utiliser deux couleurs et des actions au pas. | Enchaîner deux couleurs ou ajouter une transition."),
+                    ("Le relais sans vitesse", "Plots et 2 objets à déposer", "Prépare deux couloirs larges identiques avec un point de départ et une zone de dépôt. Aucun cavalier ne doit croiser un autre couloir.", "Les équipes passent à tour de rôle au pas ou à l’allure autorisée. Le but est de suivre le tracé et de déposer l’objet calmement, pas d’aller vite.", "Faire le parcours sans relais. | Ajouter une étape de précision au retour."),
+                ],
+                "Jeux à poney": [
+                    ("Le feu tricolore", "Cartons rouge, orange et vert", "Délimite une grande piste avec des zones de circulation. Prévois des arrêts espacés et rappelle le sens de circulation.", "Vert : avancer à l’allure demandée. Orange : ralentir et préparer l’arrêt. Rouge : s’arrêter dans une zone libre. Le coach adapte les annonces et veille aux distances.", "Faire le jeu au pas avec des annonces lentes. | Ajouter une transition maîtrisée sur le signal vert."),
+                    ("La chasse aux objets", "Objets légers, plots et panier", "Place des objets légers dans une zone accessible et sécurisée, puis un panier dans une autre zone. Les objets ne doivent pas être au sol dans une trajectoire de passage.", "Un cavalier à la fois va chercher un objet et le dépose dans le panier. Les autres attendent dans une zone définie. On valorise le calme et la précision.", "Le coach remet l’objet au cavalier à l’arrêt. | Ajouter un détour entre les zones."),
+                    ("Le chemin des animaux", "Plots et images d’animaux", "Crée un chemin large avec trois stations. À chaque station, affiche une image d’animal et une action simple à réaliser à l’arrêt ou au pas.", "Les cavaliers suivent le chemin, s’arrêtent à une station et nomment l’animal ou réalisent l’action proposée. Le coach veille à ce que le jeu reste calme et sans précipitation.", "Deux stations seulement. | Ajouter une station ou demander une transition avant l’arrêt."),
+                ],
+                "Travail à pied": [
+                    ("Le parcours en main", "Plots, barres au sol et cônes", "À pied, construis un parcours avec un slalom large, une barre au sol et un arrêt dans une zone. Chaque cheval ou poney passe individuellement.", "Le cavalier conduit en main avec une longe adaptée, garde une distance de sécurité et demande l’arrêt avant chaque atelier. Le coach montre comment se placer sans s’enrouler dans la longe.", "Slalom de trois plots sans barre. | Ajouter un changement de direction ou un arrêt plus précis."),
+                    ("Arrêt et départ", "4 plots", "Place quatre plots pour former un chemin avec des zones d’arrêt visibles.", "Le cavalier avance en main, s’arrête à chaque repère, attend que l’animal soit calme puis repart. Récompenser les réponses calmes et garder le chemin dégagé.", "Deux repères au pas. | Ajouter une marche arrière d’un ou deux pas uniquement si l’animal la connaît et que le coach l’encadre."),
+                    ("Le passage confiance", "Tapis stable ou barre au sol, plots", "Prépare un passage large avec un tapis bien fixé ou une barre au sol. Vérifie la stabilité, l’absence de glissement et la possibilité de contourner.", "Le cavalier présente l’obstacle à pied, laisse l’animal observer et ne le force pas. Récompenser toute approche calme. Chaque animal peut contourner et revenir plus tard.", "Présenter seulement un plot ou une barre au sol. | Ajouter un second élément familier, sans contrainte ni précipitation."),
+                ],
+                "Mise en selle": [
+                    ("La posture en 3 points", "Plots et repères au sol", "Délimite une piste large avec trois zones où le coach donnera un rappel de position : regard, épaules, jambes. Choisir une allure confortable.", "Les cavaliers font un tour puis se concentrent sur un seul point à chaque zone. Pas d’exercice sans les mains ou de position instable : les mains restent disponibles pour contrôler la monture.", "Rester au pas et travailler un seul repère. | Ajouter une transition entre deux zones."),
+                    ("L’équilibre dans les courbes", "4 plots", "Place quatre plots pour dessiner deux grandes courbes opposées, sans angles serrés.", "Les cavaliers suivent les courbes à l’allure adaptée en gardant une position stable. Le coach observe le regard, l’équilibre et la régularité, puis fait une pause.", "Une seule grande courbe au pas. | Enchaîner les courbes avec une transition contrôlée."),
+                    ("Le parcours des aides", "Plots et lettres", "Prépare une ligne droite, un cercle large et une zone de transition. Choisis une aide principale à travailler : direction, rythme ou transition.", "Le coach annonce la tâche avant la zone. Les cavaliers la réalisent puis décrivent ce qu’ils ont senti. Garder les exercices courts et adaptés à chaque couple.", "Faire une tâche à la fois au pas. | Enchaîner deux tâches connues."),
+                ],
+                "Voltige": [
+                    ("Préparation à pied", "Tapis, plots, matériel de voltige adapté", "Cet atelier est une préparation au sol uniquement : échauffement, équilibre statique et coordination. La voltige montée nécessite un encadrement qualifié et un cheval équipé adapté.", "Les cavaliers réalisent des exercices simples au sol sur tapis, sous surveillance : posture, équilibre sur deux pieds, coordination des bras. Ne pas réaliser de figures montées dans ce générateur.", "Exercices d’équilibre au sol très simples. | Ajouter une séquence de coordination sur tapis."),
+                ],
+                "Balade": [
+                    ("La balade des repères", "Carte simple ou repères visuels", "Le coach adulte prépare et reconnaît l’itinéraire, vérifie les conditions et prévoit un encadrement adapté. Choisir un parcours connu, sans passage dangereux.", "Avant le départ, rappeler les distances, le comportement en extérieur et les consignes de groupe. Faire des arrêts à des repères définis et vérifier régulièrement que tout le groupe suit.", "Parcours très court sur un espace connu et fermé. | Ajouter un arrêt d’observation ou une question nature, sans changer l’itinéraire reconnu."),
+                    ("Observation nature", "Cartes d’observation facultatives", "Choisis un itinéraire reconnu et sûr avec deux points d’arrêt hors de la circulation. Le coach décide si les conditions météo et le groupe permettent la sortie.", "À chaque arrêt, les cavaliers observent un élément naturel et le décrivent. Les montures restent espacées et sous contrôle ; aucun cavalier ne quitte le groupe.", "Faire l’activité dans la carrière avec des images. | Ajouter un troisième point d’observation sur le même itinéraire reconnu."),
+                ],
+                "Plat": [
+                    ("La ligne et la courbe", "4 plots", "Installe une ligne droite et un grand cercle matérialisé par des plots. Les trajectoires doivent rester larges et fluides.", "Les cavaliers alternent ligne droite et cercle en conservant une allure régulière. Le coach demande de préparer la courbe avec le regard et de garder une distance constante.", "Travailler au pas sur un grand cercle. | Ajouter une transition sur la ligne droite."),
+                    ("Le rythme régulier", "Lettres ou plots", "Place des repères sur la piste pour identifier trois segments : départ, maintien de l’allure, transition.", "Les cavaliers cherchent une allure stable sur chaque segment puis réalisent une transition préparée. Le coach privilégie la régularité et le calme.", "Une seule allure au pas. | Ajouter une transition pas-trot ou trot-pas adaptée au niveau."),
+                    ("Les transitions en douceur", "Deux plots de repère", "Définis une zone de transition entre deux plots sur une ligne droite dégagée.", "Les cavaliers préparent la transition avant la zone, la réalisent sans précipitation et repartent dans une allure régulière. Alterner les cavaliers avec suffisamment d’espace.", "Arrêt et pas. | Enchaîner deux transitions connues avec une pause entre les séries."),
+                ],
+                "Autre": [
+                    ("Le parcours à objectifs", "Plots et matériel disponible", "Avec le matériel indiqué par le coach, installe trois ateliers simples : direction, précision et transition. Retire tout matériel instable ou inadapté.", "Les cavaliers découvrent chaque atelier séparément, puis réalisent le parcours à leur rythme. Le coach choisit un objectif observable et donne un retour positif après chaque passage.", "Deux ateliers au pas. | Ajouter un atelier ou une transition adaptée."),
+                    ("Le défi collectif", "Plots et un objet léger", "Prépare une zone de départ, un atelier de précision et une zone d’arrivée. Les cavaliers ne se croisent pas et passent à tour de rôle.", "Le groupe réussit en respectant les consignes, en attendant son tour et en aidant à mémoriser le tracé. Aucun défi de vitesse.", "Faire le défi individuellement avec le coach. | Ajouter un choix de tracé ou une tâche de mémorisation."),
+                ],
+            }
+            choices = exercise_library.get(discipline, exercise_library["Autre"])
+            # Choix déterministe à partir des paramètres : mêmes choix = proposition stable.
+            key_text = f"{galop}|{discipline}|{niveau}|{int(nb)}|{int(duree)}|{contraintes}"
+            idx = sum(ord(ch) for ch in key_text) % len(choices)
+            title_ex, material, installation, déroulement, variantes = choices[idx]
+            facile, difficile = variantes.split("|", 1)
+            if galop in ["Débutant", "Galop 1"] or niveau == "Débutants":
+                allure = "au pas, avec un coach qui accompagne et simplifie les consignes"
+            elif galop in ["Galop 2", "Galop 3"] or niveau == "En progression":
+                allure = "au pas puis au trot si le coach estime le groupe prêt"
+            elif galop in ["Galop 4", "Galop 5", "Galop 6", "Galop 7"] and niveau == "Confirmés":
+                allure = "à l’allure maîtrisée choisie par le coach, sans rechercher la vitesse"
             else:
-                prompt = f"Crée un exercice d'équitation en français, pour un coach de club. Galop : {galop}. Discipline : {discipline}. Niveau du groupe : {niveau}. Nombre : {int(nb)} cavaliers. Durée : {int(duree)} minutes. Contraintes : {contraintes or 'aucune précisée'}. Donne un titre, objectifs, matériel, installation, consignes, déroulement minuté, critères de réussite, une variante plus facile et une plus difficile, et les consignes de sécurité. Exercice concret et réaliste, adapté au niveau, sans demander de comportement dangereux. N'invente pas de certification. Ne demande aucune donnée personnelle sur les élèves."
-                try:
-                    payload = json.dumps({"model":"gpt-4.1-mini","input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}]}, ensure_ascii=False).encode("utf-8")
-                    req = urllib.request.Request("https://api.openai.com/v1/responses", data=payload, headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"}, method="POST")
-                    with urllib.request.urlopen(req, timeout=60) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                    parts = []
-                    for item in result.get("output", []):
-                        for content in item.get("content", []):
-                            if content.get("type") == "output_text":
-                                parts.append(content.get("text", ""))
-                    generated = "\n".join(parts).strip()
-                    if not generated:
-                        st.error("L’IA n’a pas renvoyé de texte. Réessaie.")
-                    else:
-                        st.session_state["coach_ai_generated"] = generated
-                        st.session_state["coach_ai_meta"] = {"galop":galop,"discipline":discipline,"niveau":niveau,"nb":int(nb),"duree":int(duree)}
-                        st.rerun()
-                except urllib.error.HTTPError as e:
-                    detail = e.read().decode("utf-8", errors="ignore")[:500]
-                    st.error(f"Erreur de l’API IA ({e.code}). Vérifie la clé et les crédits disponibles. {detail}")
-                except Exception as e:
-                    st.error(f"Impossible de contacter l’IA : {e}")
+                allure = "à une allure adaptée à chaque cavalier, avec une option au pas"
+            equipment_note = f"\nMatériel/contraintes renseignés : {contraintes.strip()}" if contraintes.strip() else ""
+            warmup_min = max(2, int(int(duree) * 0.2))
+            demo_min = max(1, int(int(duree) * 0.1))
+            practice_min = max(3, int(int(duree) * 0.5))
+            cooldown_min = max(1, int(duree) - warmup_min - demo_min - practice_min)
+            generated = f"EXERCICE : {title_ex}\nDiscipline : {discipline} | Galop visé : {galop} | Niveau : {niveau}\nGroupe : {int(nb)} cavalier(s) | Durée : {int(duree)} minutes\n\nOBJECTIFS\n- Travailler la précision, l’écoute des consignes et la régularité.\n- Adapter les aides et la trajectoire à sa monture.\n- Respecter les distances et progresser sans précipitation.\n\nMATÉRIEL\n{material}{equipment_note}\n\nINSTALLATION\n{installation}\n\nDÉROULEMENT (proposition pour {int(duree)} min)\n1. Échauffement — {warmup_min} min : mise en route progressive {allure}.\n2. Démonstration — {demo_min} min : le coach montre le tracé et explique une consigne à la fois.\n3. Exercice — {practice_min} min : {déroulement}\n4. Retour au calme et bilan — {cooldown_min} min : marcher, féliciter et demander aux cavaliers ce qu’ils ont réussi.\n\nCRITÈRES DE RÉUSSITE\n- Le cavalier suit le tracé et respecte les distances.\n- Il garde une allure régulière et prépare ses transitions.\n- Il peut expliquer l’objectif travaillé.\n\nVARIANTE PLUS FACILE\n{facile.strip()}\n\nVARIANTE PLUS DIFFICILE\n{difficile.strip()}\n\nSÉCURITÉ\nLe coach adapte l’exercice au niveau réel de chaque couple, vérifie le matériel et l’espace avant de commencer, organise les passages un par un si nécessaire et arrête l’activité si les conditions ne sont pas sûres. Les variantes ne doivent jamais imposer une hauteur, une vitesse ou une figure non maîtrisée."
+            st.session_state["coach_ai_generated"] = generated
+            st.session_state["coach_ai_meta"] = {"galop":galop,"discipline":discipline,"niveau":niveau,"nb":int(nb),"duree":int(duree),"title":title_ex}
+            st.rerun()
 
         generated = st.session_state.get("coach_ai_generated", "")
         if generated:
@@ -3648,7 +3691,7 @@ def coach_page():
             st.subheader("Exercice généré — modifiable")
             edited = st.text_area("Tu peux corriger ou compléter l’exercice avant de l’enregistrer", value=generated, height=420, key="coach_ai_editable")
             meta = st.session_state.get("coach_ai_meta", {})
-            title = st.text_input("Titre à enregistrer", value="Exercice IA — " + str(meta.get("discipline", "Équitation")), key="coach_ai_title")
+            title = st.text_input("Titre à enregistrer", value=str(meta.get("title", "Exercice — " + str(meta.get("discipline", "Équitation")))), key="coach_ai_title")
             if st.button("💾 Enregistrer dans mes cours personnels", use_container_width=True, key="coach_ai_save"):
                 if not title.strip() or not edited.strip():
                     st.error("Le titre et le contenu sont nécessaires.")
