@@ -207,7 +207,7 @@ BACKUP_TABLES = [
     "rides", "notifications", "stable_staff", "stable_tasks",
     "full_boarding", "owners", "owner_horses",
     "owner_horse_assignments", "pony_assignments", "daily_assignments",
-    "equid_weekly_limits", "payments", "polls", "poll_options",
+    "daily_lesson_absences", "equid_weekly_limits", "payments", "polls", "poll_options",
     "poll_votes", "student_accounts"
 ]
 
@@ -674,6 +674,18 @@ def init_db():
             lesson_id INTEGER NOT NULL,
             child_id INTEGER NOT NULL,
             pony_id INTEGER,
+            UNIQUE(date_cours, lesson_id, child_id)
+        )
+    """)
+    # Absences ponctuelles d'un cavalier pour un cours et une date précise.
+    # Cette table séparée conserve l'inscription habituelle du cavalier.
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS daily_lesson_absences (
+            id BIGSERIAL PRIMARY KEY,
+            date_cours TEXT NOT NULL,
+            lesson_id INTEGER NOT NULL,
+            child_id INTEGER NOT NULL,
+            created_at TEXT DEFAULT '',
             UNIQUE(date_cours, lesson_id, child_id)
         )
     """)
@@ -1852,13 +1864,15 @@ def coach_page():
                     "Lien de la photo (facultatif)"
                 )
 
-                cours_choisi = st.selectbox(
-                    "Cours à attribuer",
-                    list(course_options.keys())
+                cours_choisis = st.multiselect(
+                    "Cours à attribuer (plusieurs possibles)",
+                    list(course_options.keys()),
+                    default=[],
+                    help="Tu peux sélectionner plusieurs cours pour ce cavalier."
                 )
 
                 ajouter = st.form_submit_button(
-                    "Ajouter le cavalier et son cours"
+                    "Ajouter le cavalier et ses cours"
                 )
 
                 if ajouter:
@@ -1878,10 +1892,13 @@ def coach_page():
                                 photo
                             )
                         )
-                        cours_id = course_options[cours_choisi]
+                        cours_ids = [
+                            course_options[label]
+                            for label in cours_choisis
+                            if course_options[label] is not None
+                        ]
 
-                        if cours_id is not None:
-
+                        for cours_id in cours_ids:
                             execute(
                                 """INSERT INTO assignments
                                 (child_id, pony_id, lesson_id)
@@ -1889,14 +1906,12 @@ def coach_page():
                                 (nouvel_id, cours_id)
                             )
 
+                        if cours_ids:
                             st.success(
-                                "Cavalier ajouté et inscrit à son cours !"
+                                f"Cavalier ajouté et inscrit à {len(cours_ids)} cours !"
                             )
-
                         else:
-                            st.success(
-                                "Cavalier ajouté sans cours."
-                            )
+                            st.success("Cavalier ajouté sans cours.")
 
                         st.rerun()
 
@@ -1949,9 +1964,10 @@ def coach_page():
                 # COURS ACTUEL DU CAVALIER
                 # ---------------------------------------------
 
-                attribution = one("""
+                attributions = rows("""
                     SELECT assignments.id AS assignment_id,
                            assignments.pony_id,
+                           assignments.lesson_id,
                            lessons.jour,
                            lessons.heure,
                            lessons.niveau
@@ -1959,21 +1975,18 @@ def coach_page():
                     LEFT JOIN lessons
                     ON lessons.id = assignments.lesson_id
                     WHERE assignments.child_id = ?
-                    ORDER BY assignments.id DESC
-                    LIMIT 1
+                    ORDER BY lessons.jour, lessons.heure, assignments.id
                 """, (child["id"],))
 
-                if attribution and attribution["jour"]:
-
-                    st.success(
-                        "🔒 Cours attribué : "
-                        + str(attribution["jour"])
-                        + " à "
-                        + str(attribution["heure"])
-                        + " — "
-                        + str(attribution["niveau"])
-                    )
-
+                if attributions:
+                    st.success("Cours attribués :")
+                    for attribution_item in attributions:
+                        if attribution_item["jour"]:
+                            st.write(
+                                f"• {attribution_item['jour']} à "
+                                f"{attribution_item['heure']} — "
+                                f"{attribution_item['niveau']}"
+                            )
                 else:
                     st.info("Aucun cours attribué.")
 
@@ -2013,10 +2026,19 @@ def coach_page():
                             key=f"pony_{child['id']}"
                         )
 
-                        lesson_name = st.selectbox(
-                            "Cours du cavalier",
+                        current_lesson_ids = {
+                            int(a["lesson_id"]) for a in attributions
+                            if a["lesson_id"] is not None
+                        }
+                        default_lesson_names = [
+                            label for label, lesson_id in lesson_map.items()
+                            if int(lesson_id) in current_lesson_ids
+                        ]
+                        lesson_names = st.multiselect(
+                            "Cours du cavalier (plusieurs possibles)",
                             list(lesson_map.keys()),
-                            key=f"lesson_{child['id']}"
+                            default=default_lesson_names,
+                            key=f"lessons_{child['id']}"
                         )
 
                         autorisation_exceptionnelle = st.checkbox(
@@ -2031,17 +2053,43 @@ def coach_page():
                         if enregistrer:
 
                             target_pony_id = pony_map[pony_name]
-                            target_lesson_id = lesson_map[lesson_name]
-                            target_lesson = one("SELECT duree FROM lessons WHERE id=?", (target_lesson_id,))
-                            duree_cible = int(target_lesson["duree"] or 0) if target_lesson else 0
-                            existing_assignment_id = attribution["assignment_id"] if attribution else None
-                            minutes_deja = equid_weekly_minutes(target_pony_id, existing_assignment_id)
+                            selected_lesson_ids = {
+                                int(lesson_map[label]) for label in lesson_names
+                            }
+                            existing_by_lesson = {
+                                int(a["lesson_id"]): a
+                                for a in attributions
+                                if a["lesson_id"] is not None
+                            }
+
+                            # Vérifier la limite hebdomadaire en tenant compte
+                            # de toutes les attributions existantes du cavalier.
+                            current_pony_minutes = equid_weekly_minutes(target_pony_id)
+                            excluded_minutes = 0
+                            for a in attributions:
+                                if a["pony_id"] == target_pony_id and a["lesson_id"] is not None:
+                                    lesson_info = one(
+                                        "SELECT duree FROM lessons WHERE id=?",
+                                        (a["lesson_id"],)
+                                    )
+                                    excluded_minutes += int(lesson_info["duree"] or 0) if lesson_info else 0
+
+                            selected_minutes = 0
+                            for selected_id in selected_lesson_ids:
+                                lesson_info = one(
+                                    "SELECT duree FROM lessons WHERE id=?",
+                                    (selected_id,)
+                                )
+                                selected_minutes += int(lesson_info["duree"] or 0) if lesson_info else 0
+
+                            minutes_prevues = current_pony_minutes - excluded_minutes + selected_minutes
                             limite_minutes = equid_weekly_limit(target_pony_id)
-                            if minutes_deja + duree_cible > limite_minutes:
+
+                            if minutes_prevues > limite_minutes:
                                 st.error(
                                     f"Attribution bloquée : {pony_name} dépasserait sa limite "
                                     f"de {limite_minutes / 60:.1f} h par semaine "
-                                    f"({(minutes_deja + duree_cible) / 60:.1f} h prévues). "
+                                    f"({minutes_prevues / 60:.1f} h prévues). "
                                     "Modifie la limite dans « Limites d'heures » si nécessaire."
                                 )
                             else:
@@ -2051,55 +2099,42 @@ def coach_page():
                                     AND statut='Active'
                                     AND date_debut<=?
                                     AND date_fin>=?""",
-                                    (
-                                        pony_map[pony_name],
-                                        str(date.today()),
-                                        str(date.today())
-                                    )
+                                    (target_pony_id, str(date.today()), str(date.today()))
                                 )
 
-                                if (
-                                    pension
-                                    and pension["child_id"] != child["id"]
-                                    and not autorisation_exceptionnelle
-                                ):
-
+                                if (pension and pension["child_id"] != child["id"]
+                                    and not autorisation_exceptionnelle):
                                     st.warning(
                                         "Ce cheval est en pension complète. "
-                                        "Coche l'autorisation exceptionnelle "
-                                        "pour continuer."
+                                        "Coche l'autorisation exceptionnelle pour continuer."
                                     )
-
                                 else:
-
-                                    if attribution:
-
-                                        execute(
-                                            """UPDATE assignments
-                                            SET pony_id=?, lesson_id=?
-                                            WHERE id=?""",
-                                            (
-                                                pony_map[pony_name],
-                                                lesson_map[lesson_name],
-                                                attribution["assignment_id"]
+                                    # Retirer uniquement les cours décochés.
+                                    for old_lesson_id, old_assignment in existing_by_lesson.items():
+                                        if old_lesson_id not in selected_lesson_ids:
+                                            execute(
+                                                "DELETE FROM assignments WHERE id=?",
+                                                (old_assignment["assignment_id"],)
                                             )
-                                        )
 
-                                    else:
-
-                                        execute(
-                                            """INSERT INTO assignments
-                                            (child_id, pony_id, lesson_id)
-                                            VALUES (?, ?, ?)""",
-                                            (
-                                                child["id"],
-                                                pony_map[pony_name],
-                                                lesson_map[lesson_name]
+                                    # Créer ou mettre à jour une attribution par cours.
+                                    for selected_id in selected_lesson_ids:
+                                        old_assignment = existing_by_lesson.get(selected_id)
+                                        if old_assignment:
+                                            execute(
+                                                "UPDATE assignments SET pony_id=? WHERE id=?",
+                                                (target_pony_id, old_assignment["assignment_id"])
                                             )
-                                        )
+                                        else:
+                                            execute(
+                                                """INSERT INTO assignments
+                                                (child_id, pony_id, lesson_id)
+                                                VALUES (?, ?, ?)""",
+                                                (child["id"], target_pony_id, selected_id)
+                                            )
 
                                     st.success(
-                                        "Poney et cours enregistrés."
+                                        f"Poney attribué et {len(selected_lesson_ids)} cours enregistrés."
                                     )
                                     st.rerun()
 
@@ -3484,29 +3519,34 @@ def coach_page():
             pony_map = {e["nom"]: e["id"] for e in equides}
             with st.form(f"daily_form_{selected_date}_{lesson['id']}"):
                 selections = {}
-                st.write("| Cavalier | Poney / cheval |")
+                st.write("Coche **Absent** si le cavalier ne vient pas à ce cours ce jour-là.")
+                st.write("| Cavalier | Absent | Poney / cheval |")
                 for pupil in pupils:
                     current = one("SELECT pony_id FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
                     current_id = current["pony_id"] if current else pupil["pony_id"]
+                    absence = one("SELECT id FROM daily_lesson_absences WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
+                    is_absent = bool(absence)
                     labels = ["À attribuer"] + list(pony_map.keys())
                     default_label = next((name for name, pid in pony_map.items() if pid == current_id), "À attribuer")
-                    col_rider, col_mount = st.columns([1, 2])
+                    col_rider, col_absent, col_mount = st.columns([2, 1, 2])
                     col_rider.write(f"**{pupil['prenom']} {pupil['nom'] or ''}**")
-                    choice = col_mount.selectbox("Poney / cheval", labels, index=labels.index(default_label), key=f"daily_{selected_date}_{lesson['id']}_{pupil['id']}", label_visibility="collapsed")
-                    selections[pupil["id"]] = (choice, current_id)
-                save = st.form_submit_button("Enregistrer toutes les attributions de ce cours")
+                    absent_choice = col_absent.checkbox("Absent", value=is_absent, key=f"daily_absent_{selected_date}_{lesson['id']}_{pupil['id']}")
+                    choice = col_mount.selectbox("Poney / cheval", labels, index=labels.index(default_label), key=f"daily_{selected_date}_{lesson['id']}_{pupil['id']}", label_visibility="collapsed", disabled=absent_choice)
+                    selections[pupil["id"]] = (choice, current_id, absent_choice)
+                save = st.form_submit_button("Enregistrer les attributions et les absences")
             if save:
                 errors = []
                 projected = {}
                 for equide in equides:
                     projected[equide["id"]] = equid_weekly_minutes(equide["id"])
-                # Remplace, pour chaque cavalier de ce cours, sa monture habituelle par celle choisie.
-                for child_id, (choice, previous_id) in selections.items():
-                    if choice == "À attribuer":
-                        continue
+                # Remplace la monture habituelle par celle du jour; une absence
+                # retire le cours de la charge prévue pour l'équidé.
+                for child_id, (choice, previous_id, absent_choice) in selections.items():
                     current_regular = one("SELECT pony_id FROM assignments WHERE child_id=? AND lesson_id=? ORDER BY id DESC LIMIT 1", (child_id, lesson["id"]))
                     if current_regular and current_regular["pony_id"]:
                         projected[current_regular["pony_id"]] = projected.get(current_regular["pony_id"], 0) - int(lesson["duree"] or 0)
+                    if absent_choice or choice == "À attribuer":
+                        continue
                     pony_id = pony_map[choice]
                     projected[pony_id] = projected.get(pony_id, 0) + int(lesson["duree"] or 0)
                 for equide in equides:
@@ -3517,12 +3557,16 @@ def coach_page():
                 if errors:
                     for error in errors: st.error(error)
                 else:
-                    for child_id, (choice, previous_id) in selections.items():
+                    for child_id, (choice, previous_id, absent_choice) in selections.items():
+                        if absent_choice:
+                            execute("INSERT INTO daily_lesson_absences (date_cours,lesson_id,child_id,created_at) VALUES (?,?,?,?) ON CONFLICT (date_cours,lesson_id,child_id) DO UPDATE SET created_at=EXCLUDED.created_at", (selected_date.isoformat(), lesson["id"], child_id, datetime.now().isoformat()))
+                        else:
+                            execute("DELETE FROM daily_lesson_absences WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], child_id))
                         if choice == "À attribuer":
                             execute("DELETE FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], child_id))
                         else:
                             execute("""INSERT INTO daily_assignments (date_cours,lesson_id,child_id,pony_id) VALUES (?,?,?,?) ON CONFLICT (date_cours,lesson_id,child_id) DO UPDATE SET pony_id=EXCLUDED.pony_id""", (selected_date.isoformat(), lesson["id"], child_id, pony_map[choice]))
-                    st.success("Attributions enregistrées.")
+                    st.success("Attributions et absences enregistrées pour cette date.")
                     st.rerun()
         st.divider()
         st.subheader("Générer le planning PDF de la journée")
@@ -3540,6 +3584,10 @@ def coach_page():
             data = [["Prénom du cavalier", "Poney / cheval"]]
             pupils = rows("""SELECT c.id,c.prenom,a.pony_id FROM assignments a JOIN children c ON c.id=a.child_id WHERE a.lesson_id=? ORDER BY c.prenom""", (lesson["id"],))
             for pupil in pupils:
+                absent = one("SELECT id FROM daily_lesson_absences WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
+                if absent:
+                    data.append([pupil["prenom"] + " — ABSENT", "—"])
+                    continue
                 daily = one("SELECT pony_id FROM daily_assignments WHERE date_cours=? AND lesson_id=? AND child_id=?", (selected_date.isoformat(), lesson["id"], pupil["id"]))
                 pony_id = daily["pony_id"] if daily else pupil["pony_id"]
                 pony = one("SELECT nom FROM ponies WHERE id=?", (pony_id,)) if pony_id else None
